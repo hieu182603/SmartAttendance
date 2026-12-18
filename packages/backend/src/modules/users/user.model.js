@@ -1,6 +1,17 @@
 import mongoose from "mongoose";
 import { hashPassword, comparePassword } from "../../utils/bcrypt.util.js";
 
+// Never serialize raw face embeddings or face photo references in API responses.
+// Code that needs them reads the document fields directly (not via JSON).
+export function stripBiometricFields(doc, ret) {
+  if (ret && ret.faceData) {
+    delete ret.faceData.embeddings;
+    delete ret.faceData.faceImages;
+    delete ret.faceData.faceImagePublicIds;
+  }
+  return ret;
+}
+
 const userSchema = new mongoose.Schema(
   {
     companyId: {
@@ -142,14 +153,14 @@ const userSchema = new mongoose.Schema(
         given: { type: Boolean, default: false },
         givenAt: { type: Date, default: null },
         version: { type: String, default: null }, // policy version at time of consent
-        channel: { type: String, enum: ["web", "mobile", null], default: null },
+        channel: { type: String, enum: ["web", "mobile", "lark", null], default: null },
         withdrawnAt: { type: Date, default: null },
       },
     },
   },
   { 
     timestamps: true,
-    toJSON: { virtuals: true },
+    toJSON: { virtuals: true, transform: stripBiometricFields },
     toObject: { virtuals: true }
   }
 );

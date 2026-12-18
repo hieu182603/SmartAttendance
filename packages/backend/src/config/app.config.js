@@ -77,8 +77,11 @@ export const ATTENDANCE_CONFIG = {
     10
   ),
 
-  // Face verification requirement (default: false for backward compatibility)
-  REQUIRE_FACE_VERIFICATION: process.env.REQUIRE_FACE_VERIFICATION === 'true',
+  // Face verification requirement (default: true, safe by default).
+  // Only applies when ENABLE_FACE_RECOGNITION=true and the user has a registered face.
+  // Set REQUIRE_FACE_VERIFICATION=false to allow GPS-only attendance when the photo is
+  // missing or the AI service is unreachable. A mismatched face is always rejected.
+  REQUIRE_FACE_VERIFICATION: process.env.REQUIRE_FACE_VERIFICATION !== 'false',
 };
 
 export const PAGINATION_CONFIG = {

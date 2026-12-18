@@ -283,7 +283,7 @@ export class AuthService {
     // Lấy user hiện tại
     static async getCurrentUser(userId) {
         const user = await UserModel.findById(userId)
-            .select("-password -otp -otpExpires")
+            .select("-password -otp -otpExpires -faceData.embeddings -faceData.faceImages -faceData.faceImagePublicIds")
             .populate("department", "name code")
             .populate("branch", "name address")
             .populate("companyId", "name");

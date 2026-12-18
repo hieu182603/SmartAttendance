@@ -6,21 +6,11 @@ import { logActivityWithoutRequest } from "../../utils/logger.util.js";
 import { redisDel } from "../../config/redis.js";
 import FormData from "form-data";
 import axios from "axios";
-
-// Average N L2-normalized embeddings and re-normalize the result.
-// InsightFace embeddings are unit vectors, so the mean must be re-normalized
-// before cosine similarity comparison to avoid magnitude bias.
-const computeMeanEmbedding = (embeddings) => {
-  const dim = embeddings[0].length;
-  const mean = new Array(dim).fill(0);
-  for (const emb of embeddings) {
-    for (let i = 0; i < dim; i++) mean[i] += emb[i];
-  }
-  const n = embeddings.length;
-  const raw = mean.map((v) => v / n);
-  const norm = Math.sqrt(raw.reduce((s, v) => s + v * v, 0));
-  return norm > 0 ? raw.map((v) => v / norm) : raw;
-};
+import {
+  computeMeanEmbedding,
+  checkEmbeddingsMatchExisting,
+  cloudinaryPublicIdFromUrl,
+} from "./face-identity.util.js";
 
 /**
  * Custom error classes for face recognition
@@ -119,7 +109,7 @@ export class FaceService {
    * @param {string} livenessData.liveness_challenge - Liveness challenge type
    * @returns {Promise<{success: boolean, embeddings: Array, faceImages: Array, errors?: Array}>}
    */
-  async registerUserFace(userId, imageFiles, livenessData = null) {
+  async registerUserFace(userId, imageFiles, livenessData = null, options = {}) {
     // Declare variables outside try block for cleanup in catch
     let uploadedPublicIds = [];
 
@@ -146,24 +136,7 @@ export class FaceService {
         throw new Error("User not found");
       }
 
-      // Upload images to Cloudinary and track publicIds for cleanup
-      const uploadedImages = [];
-      uploadedPublicIds = []; // Reset array
       const uploadErrors = [];
-
-      for (let i = 0; i < imageFiles.length; i++) {
-        try {
-          const result = await uploadFaceImage(imageFiles[i].buffer);
-          uploadedImages.push(result.url);
-          uploadedPublicIds.push(result.publicId);
-        } catch (error) {
-          uploadErrors.push(`Image ${i + 1}: ${error.message}`);
-        }
-      }
-
-      if (uploadedImages.length === 0) {
-        throw new Error(`Failed to upload images. Errors: ${uploadErrors.join("; ")}`);
-      }
 
       // Prepare form data for AI service
       const formData = new FormData();
@@ -289,18 +262,56 @@ export class FaceService {
         );
       }
 
+      // Identity continuity: when a face is already registered, the new set must
+      // belong to the same person (blocks swapping in someone else's face with a
+      // stolen session). A real re-enrollment goes through DELETE + POST /register.
+      if (
+        options.requireMatchExisting &&
+        user.faceData?.isRegistered &&
+        user.faceData?.embeddings?.length > 0
+      ) {
+        const threshold = FACE_RECOGNITION_CONFIG.VERIFICATION_THRESHOLD;
+        const check = checkEmbeddingsMatchExisting(user.faceData.embeddings, embeddings, threshold);
+        if (!check.ok) {
+          throw new FaceVerificationFailedError(
+            "Khuôn mặt mới không khớp với khuôn mặt đã đăng ký. Nếu cần đăng ký lại từ đầu, hãy xóa dữ liệu khuôn mặt cũ trước.",
+            check.minSimilarity,
+            threshold
+          );
+        }
+      }
+
+      // Upload images to Cloudinary only after the AI service accepted them
+      // (no biometric images are stored for rejected attempts).
+      const uploadedImages = [];
+      uploadedPublicIds = []; // Reset array
+
+      for (let i = 0; i < imageFiles.length; i++) {
+        try {
+          const result = await uploadFaceImage(imageFiles[i].buffer);
+          uploadedImages.push(result.url);
+          uploadedPublicIds.push(result.publicId);
+        } catch (error) {
+          uploadErrors.push(`Image ${i + 1}: ${error.message}`);
+        }
+      }
+
+      if (uploadedImages.length === 0) {
+        throw new Error(`Failed to upload images. Errors: ${uploadErrors.join("; ")}`);
+      }
+
       // Store old publicIds for cleanup if replacing existing registration
-      const oldPublicIds = user.faceData?.faceImagePublicIds || [];
+      const oldPublicIds = [...(user.faceData?.faceImagePublicIds || [])];
 
       // Update user's face data
-      user.faceData = {
-        isRegistered: true,
-        embeddings: embeddings,
-        registeredAt: new Date(),
-        faceImages: uploadedImages,
-        faceImagePublicIds: uploadedPublicIds,
-        lastVerifiedAt: null,
-      };
+      // Set fields one by one so the consent record (NĐ 13/2023) is kept.
+      if (!user.faceData) user.faceData = {};
+      user.faceData.isRegistered = true;
+      user.faceData.embeddings = embeddings;
+      user.faceData.registeredAt = new Date();
+      user.faceData.faceImages = uploadedImages;
+      user.faceData.faceImagePublicIds = uploadedPublicIds;
+      user.faceData.lastVerifiedAt = null;
 
       // Save user data
       await user.save();
@@ -331,10 +342,11 @@ export class FaceService {
         status: "success",
       });
 
+      // Never send embeddings or image URLs back to the client.
       return {
         success: true,
-        embeddings: embeddings,
-        faceImages: uploadedImages,
+        faceCount: embeddings.length,
+        registeredAt: user.faceData.registeredAt,
         errors: uploadErrors.length > 0 ? uploadErrors : undefined,
       };
     } catch (error) {
@@ -614,10 +626,12 @@ export class FaceService {
     }
 
     if (mode === "replace") {
-      // Delete old embeddings and register new ones
-      return await this.registerUserFace(userId, newImageFiles, livenessData);
+      // Replacing an existing face requires the new images to match it.
+      return await this.registerUserFace(userId, newImageFiles, livenessData, {
+        requireMatchExisting: true,
+      });
     } else if (mode === "append") {
-      // Add new embeddings to existing set
+      // Add new embeddings to an existing registration (same person only)
       const MAX_EMBEDDINGS = 15;
       const MIN_IMAGES = 1;
 
@@ -625,27 +639,17 @@ export class FaceService {
         throw new Error(`At least ${MIN_IMAGES} image required for update`);
       }
 
-      // Upload new images and track publicIds
-      const uploadedImages = [];
-      const uploadedPublicIds = [];
-      try {
-        for (const file of newImageFiles) {
-          const result = await uploadFaceImage(file.buffer);
-          uploadedImages.push(result.url);
-          uploadedPublicIds.push(result.publicId);
-        }
-      } catch (uploadError) {
-        if (uploadedPublicIds.length > 0) {
-          try {
-            await deleteFaceImages(uploadedPublicIds);
-          } catch (cleanupError) {
-            console.error("Failed to cleanup uploaded images after upload failure:", cleanupError);
-          }
-        }
-        throw uploadError;
+      const existingEmbeddings = user.faceData?.embeddings || [];
+      if (!user.faceData?.isRegistered || existingEmbeddings.length === 0) {
+        const notRegistered = new AIServiceError(
+          "Bạn chưa đăng ký khuôn mặt. Vui lòng đăng ký trước khi bổ sung ảnh.",
+          "FACE_NOT_REGISTERED"
+        );
+        notRegistered.statusCode = 400;
+        throw notRegistered;
       }
 
-      // Get new embeddings
+      // Get new embeddings first (nothing is uploaded until the AI accepts them)
       const formData = new FormData();
       for (const file of newImageFiles) {
         formData.append("images", file.buffer, {
@@ -670,60 +674,81 @@ export class FaceService {
         }
       }
 
+      let aiResponse;
       try {
-        const aiResponse = await aiServiceClient.registerFaces(formData);
-        if (!aiResponse.data.success) {
-          if (uploadedPublicIds.length > 0) {
-            try {
-              await deleteFaceImages(uploadedPublicIds);
-            } catch (cleanupError) {
-              console.error("Failed to cleanup uploaded images after AI validation failure:", cleanupError);
-            }
-          }
+        aiResponse = await aiServiceClient.registerFaces(formData);
+      } catch (error) {
+        this._handleAIError(error);
+      }
+      if (aiResponse.status >= 400 || !aiResponse.data?.success) {
+        this._throwFromAIResponse(aiResponse);
+      }
 
-          const errorCode = aiResponse.data.error_code || "AI_SERVICE_ERROR";
-          const errorMessage = aiResponse.data.error || "Face update failed";
-          const errorDetails = aiResponse.data.error_details || null;
+      const newEmbeddings = (aiResponse.data.faces || []).map((face) => face.embedding);
+      if (newEmbeddings.length === 0) {
+        throw new FaceNotDetectedError("No valid face found in the new images");
+      }
 
-          switch (errorCode) {
-            case "NO_FACE_DETECTED":
-              throw new FaceNotDetectedError(errorMessage, errorDetails);
-            case "MULTIPLE_FACES":
-              throw new MultipleFacesError(errorMessage, errorDetails);
-            case "POOR_IMAGE_QUALITY":
-              throw new PoorImageQualityError(errorMessage, errorDetails);
-            case "AI_SERVICE_ERROR":
-            default:
-              throw new AIServiceError(errorMessage, errorCode, errorDetails);
-          }
+      // The new images must be the same person as the registered face.
+      const threshold = FACE_RECOGNITION_CONFIG.VERIFICATION_THRESHOLD;
+      const check = checkEmbeddingsMatchExisting(existingEmbeddings, newEmbeddings, threshold);
+      if (!check.ok) {
+        throw new FaceVerificationFailedError(
+          "Ảnh mới không khớp với khuôn mặt đã đăng ký.",
+          check.minSimilarity,
+          threshold
+        );
+      }
+
+      // Upload only after the AI and identity checks passed
+      const uploadedImages = [];
+      const uploadedPublicIds = [];
+      try {
+        for (const file of newImageFiles) {
+          const result = await uploadFaceImage(file.buffer);
+          uploadedImages.push(result.url);
+          uploadedPublicIds.push(result.publicId);
         }
+      } catch (uploadError) {
+        if (uploadedPublicIds.length > 0) {
+          await deleteFaceImages(uploadedPublicIds).catch((cleanupError) =>
+            console.error("Failed to cleanup uploaded images after upload failure:", cleanupError)
+          );
+        }
+        throw uploadError;
+      }
 
-        const newEmbeddings = aiResponse.data.faces.map((face) => face.embedding);
-        const totalEmbeddings = [...(user.faceData.embeddings || []), ...newEmbeddings];
+      try {
+        const allPublicIds = [...(user.faceData.faceImagePublicIds || []), ...uploadedPublicIds];
+        const keptPublicIds = allPublicIds.slice(-MAX_EMBEDDINGS);
+        const droppedPublicIds = allPublicIds.slice(0, allPublicIds.length - keptPublicIds.length);
 
-        user.faceData.embeddings = totalEmbeddings.slice(-MAX_EMBEDDINGS);
+        user.faceData.embeddings = [...existingEmbeddings, ...newEmbeddings].slice(-MAX_EMBEDDINGS);
         user.faceData.faceImages = [...(user.faceData.faceImages || []), ...uploadedImages].slice(-MAX_EMBEDDINGS);
-        user.faceData.faceImagePublicIds = [...(user.faceData.faceImagePublicIds || []), ...uploadedPublicIds].slice(-MAX_EMBEDDINGS);
+        user.faceData.faceImagePublicIds = keptPublicIds;
         user.faceData.registeredAt = new Date();
         user.faceData.isRegistered = true;
 
         await user.save();
         redisDel(`face_data:${userId}`).catch(() => {});
 
+        // Images that rolled out of the window are no longer referenced anywhere.
+        if (droppedPublicIds.length > 0) {
+          deleteFaceImages(droppedPublicIds).catch((err) =>
+            console.error("Failed to delete face images that rolled out of the window:", err)
+          );
+        }
+
         return {
           success: true,
-          embeddings: user.faceData.embeddings,
-          faceImages: user.faceData.faceImages,
+          faceCount: user.faceData.embeddings.length,
+          registeredAt: user.faceData.registeredAt,
         };
-      } catch (aiError) {
-        if (uploadedPublicIds.length > 0) {
-          try {
-            await deleteFaceImages(uploadedPublicIds);
-          } catch (cleanupError) {
-            console.error("Failed to cleanup uploaded images after AI service failure:", cleanupError);
-          }
-        }
-        throw aiError;
+      } catch (saveError) {
+        await deleteFaceImages(uploadedPublicIds).catch((cleanupError) =>
+          console.error("Failed to cleanup uploaded images after save failure:", cleanupError)
+        );
+        throw saveError;
       }
     } else {
       throw new Error(`Invalid update mode: ${mode}`);
@@ -751,18 +776,22 @@ export class FaceService {
         }
       }
 
-      // Clear the face data
-      user.faceData = {
-        isRegistered: false,
-        embeddings: [],
-        registeredAt: null,
-        faceImages: [],
-        faceImagePublicIds: [],
-        lastVerifiedAt: null,
-      };
+      // Clear the face data (fields one by one so the consent record is kept;
+      // withdrawConsent updates it separately).
+      if (!user.faceData) user.faceData = {};
+      user.faceData.isRegistered = false;
+      user.faceData.embeddings = [];
+      user.faceData.registeredAt = null;
+      user.faceData.faceImages = [];
+      user.faceData.faceImagePublicIds = [];
+      user.faceData.lastVerifiedAt = null;
 
       await user.save();
       redisDel(`face_data:${userId}`).catch(() => {});
+
+      // Face photos kept on attendance records (failed attempts before an OTP
+      // fallback) are biometric data too: remove them with the rest.
+      await this._deleteAttendanceFaceImages(userId);
 
     await logActivityWithoutRequest({
       userId,
@@ -774,6 +803,42 @@ export class FaceService {
       },
       status: "success",
     });
+  }
+
+  /**
+   * Delete failed-attempt face photos stored on the user's attendance records.
+   * Best effort on Cloudinary; the database references are always cleared.
+   * @private
+   */
+  async _deleteAttendanceFaceImages(userId) {
+    try {
+      const { AttendanceModel } = await import("../attendance/attendance.model.js");
+      const records = await AttendanceModel.find({
+        userId,
+        "failedFaceImages.0": { $exists: true },
+      })
+        .select("failedFaceImages")
+        .lean();
+      if (records.length === 0) return 0;
+
+      const publicIds = records
+        .flatMap((r) => r.failedFaceImages || [])
+        .map(cloudinaryPublicIdFromUrl)
+        .filter(Boolean);
+      if (publicIds.length > 0) {
+        await deleteFaceImages(publicIds).catch((err) =>
+          console.error("Failed to delete attendance face images from Cloudinary:", err)
+        );
+      }
+      await AttendanceModel.updateMany(
+        { userId, "failedFaceImages.0": { $exists: true } },
+        { $set: { failedFaceImages: [] } }
+      );
+      return publicIds.length;
+    } catch (err) {
+      console.error("Failed to clear attendance face images:", err);
+      return 0;
+    }
   }
 
   /**
@@ -796,418 +861,7 @@ export class FaceService {
   }
 
   // ==========================================================================
-  // UNIFIED FACE SCAN (Register OR Verify + Attendance)
-  // ==========================================================================
-
-  /**
-   * Compute element-wise mean of multiple embedding vectors
-   * @param {Array<Array<number>>} embeddings - Array of embedding vectors (each 512-dim)
-   * @returns {Array<number>} Mean embedding vector
-   */
-  static computeMeanEmbedding(embeddings) {
-    if (!embeddings || embeddings.length === 0) return [];
-    if (embeddings.length === 1) return [...embeddings[0]];
-
-    const dim = embeddings[0].length;
-    const mean = new Array(dim).fill(0);
-
-    for (const emb of embeddings) {
-      for (let i = 0; i < dim; i++) {
-        mean[i] += emb[i];
-      }
-    }
-
-    for (let i = 0; i < dim; i++) {
-      mean[i] /= embeddings.length;
-    }
-
-    return mean;
-  }
-
-  /**
-   * Unified face scan — auto-detects registration vs verification flow
-   *
-   * @param {string} userId
-   * @param {Array<Express.Multer.File>} imageFiles - 1–5 images
-   * @param {Object} livenessData - { livenessPassed: boolean }
-   * @param {string|null} deviceId - Optional device identifier
-   * @returns {Promise<Object>} Unified response
-   *
-   * Concurrency notes:
-   * - AttendanceModel has a unique compound index { userId, date } which prevents
-   *   duplicate records even under concurrent requests.
-   * - Mongoose save() uses optimistic locking — concurrent saves will throw a
-   *   duplicate key error caught and handled gracefully.
-   */
-  async faceScan(userId, imageFiles, livenessData = null, deviceId = null) {
-    // Per kehoach.md Phase 1: we DO NOT trust a client-provided `livenessPassed`
-    // flag anymore. Spoof rejection is handled server-side by the passive
-    // anti-spoofing pipeline inside the AI service (SFAS + texture, fail-closed).
-    // `livenessData` is kept as a parameter only for backwards compatibility
-    // with existing callers but is no longer validated.
-    void livenessData;
-
-    if (!imageFiles || imageFiles.length === 0) {
-      throw new AIServiceError(
-        "At least 1 image is required for face scan.",
-        "VALIDATION_ERROR"
-      );
-    }
-
-    // ── Step 2: Lookup user ─────────────────────────────────────────────
-    const user = await UserModel.findById(userId);
-    if (!user) {
-      throw new Error("User not found");
-    }
-
-    const hasExistingFace = user.hasFaceRegistered();
-
-    // ── Step 3A: REGISTRATION FLOW ──────────────────────────────────────
-    if (!hasExistingFace) {
-      return await this._scanRegister(user, imageFiles, livenessData);
-    }
-
-    // ── Step 3B: VERIFICATION FLOW ──────────────────────────────────────
-    return await this._scanVerify(user, imageFiles, deviceId);
-  }
-
-  /**
-   * Registration sub-flow for faceScan
-   * @private
-   */
-  async _scanRegister(user, imageFiles, livenessData) {
-    const MIN_IMAGES = FACE_RECOGNITION_CONFIG.MIN_REGISTRATION_IMAGES;
-    const MAX_IMAGES = FACE_RECOGNITION_CONFIG.MAX_REGISTRATION_IMAGES;
-
-    if (imageFiles.length < MIN_IMAGES) {
-      throw new AIServiceError(
-        `Registration requires ${MIN_IMAGES}–${MAX_IMAGES} images. Provided: ${imageFiles.length}`,
-        "VALIDATION_ERROR",
-        { required: MIN_IMAGES, provided: imageFiles.length }
-      );
-    }
-
-    if (imageFiles.length > MAX_IMAGES) {
-      throw new AIServiceError(
-        `Maximum ${MAX_IMAGES} images allowed. Provided: ${imageFiles.length}`,
-        "VALIDATION_ERROR",
-        { max: MAX_IMAGES, provided: imageFiles.length }
-      );
-    }
-
-    // Upload images to Cloudinary
-    const { uploadFaceImage, deleteFaceImages } = await import("../../utils/cloudinary.js");
-    const uploadedImages = [];
-    const uploadedPublicIds = [];
-
-    try {
-      for (const file of imageFiles) {
-        const result = await uploadFaceImage(file.buffer);
-        uploadedImages.push(result.url);
-        uploadedPublicIds.push(result.publicId);
-      }
-    } catch (uploadError) {
-      if (uploadedPublicIds.length > 0) {
-        try { await deleteFaceImages(uploadedPublicIds); } catch (_) { /* cleanup best-effort */ }
-      }
-      throw uploadError;
-    }
-
-    // Call AI service to extract embeddings
-    const formData = new FormData();
-    for (const file of imageFiles) {
-      formData.append("images", file.buffer, {
-        filename: file.originalname || "face.jpg",
-        contentType: file.mimetype || "image/jpeg",
-      });
-    }
-
-    // Append liveness data
-    if (livenessData) {
-      formData.append("liveness_success", "true");
-      formData.append("liveness_passed", "true");
-      if (livenessData.liveness_confidence !== undefined) {
-        formData.append("liveness_confidence", livenessData.liveness_confidence.toString());
-      }
-      if (livenessData.liveness_challenge) {
-        formData.append("liveness_challenge", livenessData.liveness_challenge);
-      }
-    }
-
-    let aiResponse;
-    try {
-      aiResponse = await aiServiceClient.registerFaces(formData);
-    } catch (error) {
-      // Cleanup uploaded images on AI failure
-      if (uploadedPublicIds.length > 0) {
-        try { await deleteFaceImages(uploadedPublicIds); } catch (_) { /* cleanup */ }
-      }
-      this._handleAIError(error);
-    }
-
-    if (aiResponse.status >= 400 || !aiResponse.data.success) {
-      if (uploadedPublicIds.length > 0) {
-        try { await deleteFaceImages(uploadedPublicIds); } catch (_) { /* cleanup */ }
-      }
-      this._throwFromAIResponse(aiResponse);
-    }
-
-    // Extract individual embeddings
-    const individualEmbeddings = aiResponse.data.faces.map((face) => face.embedding);
-
-    if (individualEmbeddings.length < MIN_IMAGES) {
-      if (uploadedPublicIds.length > 0) {
-        try { await deleteFaceImages(uploadedPublicIds); } catch (_) { /* cleanup */ }
-      }
-      throw new AIServiceError(
-        `Only ${individualEmbeddings.length} valid face(s) detected, minimum ${MIN_IMAGES} required.`,
-        "VALIDATION_ERROR",
-        { valid_faces: individualEmbeddings.length, required: MIN_IMAGES }
-      );
-    }
-
-    // Compute mean embedding
-    const meanEmbedding = FaceService.computeMeanEmbedding(individualEmbeddings);
-
-    // Store old publicIds for cleanup
-    const oldPublicIds = user.faceData?.faceImagePublicIds || [];
-
-    // Save to user profile — mean embedding first, then individuals
-    user.faceData = {
-      isRegistered: true,
-      embeddings: [meanEmbedding, ...individualEmbeddings],
-      registeredAt: new Date(),
-      faceImages: uploadedImages,
-      faceImagePublicIds: uploadedPublicIds,
-      lastVerifiedAt: null,
-    };
-
-    await user.save();
-    redisDel(`face_data:${user._id}`).catch(() => {});
-
-    // Cleanup old images
-    if (oldPublicIds.length > 0) {
-      try { await deleteFaceImages(oldPublicIds); } catch (_) { /* best-effort */ }
-    }
-
-    // Log activity
-    await logActivityWithoutRequest({
-      userId: user._id,
-      action: "register_face",
-      entityType: "user",
-      entityId: user._id,
-      details: {
-        description: "Face registered via unified scan endpoint",
-        imageCount: uploadedImages.length,
-        validFaces: individualEmbeddings.length,
-        timestamp: new Date(),
-      },
-      status: "success",
-    });
-
-    return {
-      status: "registered",
-      message: "Face registered successfully",
-    };
-  }
-
-  /**
-   * Verification + attendance sub-flow for faceScan
-   * @private
-   */
-  async _scanVerify(user, imageFiles, deviceId) {
-    const candidateImage = imageFiles[0]; // Use first image for verification
-
-    // Call AI service to verify
-    const formData = new FormData();
-    formData.append("image", candidateImage.buffer, {
-      filename: "verify.jpg",
-      contentType: candidateImage.mimetype || "image/jpeg",
-    });
-    formData.append(
-      "reference_embeddings_json",
-      JSON.stringify(user.faceData.embeddings)
-    );
-    formData.append(
-      "threshold",
-      FACE_RECOGNITION_CONFIG.SCAN_SIMILARITY_THRESHOLD.toString()
-    );
-
-    let aiResponse;
-    try {
-      aiResponse = await aiServiceClient.verifyFace(formData);
-    } catch (error) {
-      this._handleAIError(error);
-    }
-
-    if (aiResponse.status >= 400 || aiResponse.data.error) {
-      this._throwFromAIResponse(aiResponse);
-    }
-
-    const similarity = aiResponse.data.similarity;
-    const threshold = FACE_RECOGNITION_CONFIG.SCAN_SIMILARITY_THRESHOLD;
-    const isMatch = similarity >= threshold;
-
-    if (!isMatch) {
-      throw new FaceVerificationFailedError(
-        `Face verification failed. Similarity: ${(similarity * 100).toFixed(1)}%, required: ${(threshold * 100).toFixed(1)}%`,
-        similarity,
-        threshold
-      );
-    }
-
-    // ── Record attendance ────────────────────────────────────────────────
-    const { AttendanceModel } = await import("../attendance/attendance.model.js");
-
-    const now = new Date();
-    const dateOnly = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()));
-
-    let attendance = await AttendanceModel.findOne({ userId: user._id, date: dateOnly });
-    let action = "check_in";
-
-    if (!attendance) {
-      // First scan today → check-in
-      attendance = new AttendanceModel({
-        userId: user._id,
-        date: dateOnly,
-        checkIn: now,
-        status: "present",
-      });
-    } else if (!attendance.checkOut) {
-      // Already checked in, no check-out → check-out
-      attendance.checkOut = now;
-      attendance.calculateWorkHours();
-      action = "check_out";
-    } else {
-      // Already has both check-in and check-out
-      // Update lastVerifiedAt for face data
-      user.faceData.lastVerifiedAt = now;
-      await user.save();
-
-      return {
-        status: "verified",
-        confidence: similarity,
-        attendanceRecorded: false,
-        message: "Face verified successfully. Attendance already recorded for today.",
-      };
-    }
-
-    try {
-      await attendance.save();
-    } catch (saveError) {
-      // Handle duplicate key error from concurrent requests
-      if (saveError.code === 11000) {
-        // Another request already created the attendance record — refetch and retry
-        attendance = await AttendanceModel.findOne({ userId: user._id, date: dateOnly });
-        if (attendance && !attendance.checkOut) {
-          attendance.checkOut = now;
-          attendance.calculateWorkHours();
-          action = "check_out";
-          await attendance.save();
-        } else {
-          return {
-            status: "verified",
-            confidence: similarity,
-            attendanceRecorded: false,
-            message: "Face verified successfully. Attendance already recorded for today.",
-          };
-        }
-      } else {
-        throw saveError;
-      }
-    }
-
-    // Update face lastVerifiedAt
-    user.faceData.lastVerifiedAt = now;
-    await user.save();
-
-    const { logFaceRecognitionEvent } = await import("./face-audit.util.js");
-    await logFaceRecognitionEvent({
-      userId: user._id,
-      action: "face_scan_success",
-      entityId: attendance._id,
-      details: {
-        description: `Attendance ${action} via face scan`,
-        attendanceAction: action,
-        confidence: similarity,
-        deviceId: deviceId || null,
-        timestamp: now,
-      },
-      status: "success",
-    });
-
-    return {
-      status: "verified",
-      confidence: similarity,
-      attendanceRecorded: true,
-      action, // "check_in" | "check_out"
-      checkIn: attendance.checkIn,
-      checkOut: attendance.checkOut || null,
-      workHours: attendance.workHours || 0,
-    };
-  }
-
-  /**
-   * Record attendance after OTP fallback verification (no AI face check).
-   * Called by FaceController after user passes the 6-digit email OTP.
-   */
-  async recordAttendanceWithOtpFallback(userId, failedFaceImages = []) {
-    const { AttendanceModel } = await import("../attendance/attendance.model.js");
-
-    const now = new Date();
-    const dateOnly = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()));
-
-    let attendance = await AttendanceModel.findOne({ userId, date: dateOnly });
-    let action = "check_in";
-
-    if (!attendance) {
-      attendance = new AttendanceModel({
-        userId,
-        date: dateOnly,
-        checkIn: now,
-        status: "present",
-        verificationFallback: "otp",
-        failedFaceImages,
-      });
-    } else if (!attendance.checkOut) {
-      attendance.checkOut = now;
-      attendance.verificationFallback = "otp";
-      if (failedFaceImages.length > 0) {
-        attendance.failedFaceImages = [...(attendance.failedFaceImages || []), ...failedFaceImages];
-      }
-      attendance.calculateWorkHours();
-      action = "check_out";
-    } else {
-      return {
-        status: "verified",
-        attendanceRecorded: false,
-        message: "Attendance already recorded for today.",
-      };
-    }
-
-    await attendance.save();
-
-    await logActivityWithoutRequest({
-      userId,
-      action: `face_fallback_otp_${action}`,
-      entityType: "attendance",
-      entityId: attendance._id,
-      details: { description: `Attendance ${action} via OTP fallback`, timestamp: now },
-      status: "success",
-    });
-
-    return {
-      status: "verified",
-      attendanceRecorded: true,
-      action,
-      checkIn: attendance.checkIn,
-      checkOut: attendance.checkOut || null,
-      workHours: attendance.workHours || 0,
-    };
-  }
-
-  // ==========================================================================
-  // HELPERS (shared by scan sub-flows)
+  // HELPERS (AI error mapping)
   // ==========================================================================
 
   /**

@@ -245,3 +245,149 @@ describe("TC-FACE-006: Delete registered face", () => {
     expect(res.status).toBe(403);
   });
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// TC-FACE-007: /api/face/scan đã bị gỡ (tự đăng ký không cần đồng ý, bỏ qua GPS)
+// ─────────────────────────────────────────────────────────────────────────────
+describe("TC-FACE-007: /api/face/scan removed", () => {
+  test("returns 410 and records nothing", async () => {
+    const token = await tokenFor(users.employee);
+    const res = await request(app)
+      .post("/api/face/scan")
+      .set("Authorization", `Bearer ${token}`)
+      .attach("images", fakeImageBuffer, { filename: "face1.jpg", contentType: "image/jpeg" });
+
+    expect(res.status).toBe(410);
+    expect(res.body.errorCode).toBe("ENDPOINT_REMOVED");
+
+    const fresh = await UserModel.findById(users.employee._id).lean();
+    expect(fresh.faceData?.isRegistered).not.toBe(true);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// TC-FACE-008: OTP dự phòng vẫn phải qua GPS / geofence
+// ─────────────────────────────────────────────────────────────────────────────
+describe("TC-FACE-008: OTP fallback still enforces location", () => {
+  const createOtp = async (code = "123456") => {
+    const { OtpModel } = await import("../../src/modules/otp/otp.model.js");
+    await OtpModel.create({
+      userId: users.employee._id,
+      email: users.employee.email,
+      code,
+      purpose: "face_fallback",
+      expiresAt: new Date(Date.now() + 10 * 60 * 1000),
+    });
+    return OtpModel;
+  };
+
+  test("rejects an OTP request without GPS coordinates", async () => {
+    await createOtp();
+    const token = await tokenFor(users.employee);
+    const res = await request(app)
+      .post("/api/face/verify-fallback-otp")
+      .set("Authorization", `Bearer ${token}`)
+      .send({ otp: "123456" });
+
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe("LOCATION_REQUIRED");
+  });
+
+  test("does not record attendance outside any office and keeps the OTP", async () => {
+    const OtpModel = await createOtp();
+    const { AttendanceModel } = await import("../../src/modules/attendance/attendance.model.js");
+    const token = await tokenFor(users.employee);
+
+    const res = await request(app)
+      .post("/api/face/verify-fallback-otp")
+      .set("Authorization", `Bearer ${token}`)
+      .send({ otp: "123456", latitude: 0, longitude: 0, accuracy: 10 });
+
+    expect(res.status).toBeGreaterThanOrEqual(400);
+    expect(res.body.success).toBe(false);
+    expect(await AttendanceModel.countDocuments({ userId: users.employee._id })).toBe(0);
+    // OTP is only consumed when attendance is actually recorded
+    expect(await OtpModel.countDocuments({ userId: users.employee._id, purpose: "face_fallback" })).toBe(1);
+  });
+
+  test("a wrong OTP is still rejected", async () => {
+    await createOtp("123456");
+    const token = await tokenFor(users.employee);
+    const res = await request(app)
+      .post("/api/face/verify-fallback-otp")
+      .set("Authorization", `Bearer ${token}`)
+      .send({ otp: "654321", latitude: 21.0, longitude: 105.8 });
+
+    expect(res.status).toBe(400);
+    expect(res.body.success).toBe(false);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// TC-FACE-009: Không trả embeddings / ảnh khuôn mặt trong API người dùng
+// ─────────────────────────────────────────────────────────────────────────────
+describe("TC-FACE-009: Biometric fields are not exposed", () => {
+  test("GET /api/users/me hides embeddings and face image references", async () => {
+    await UserModel.updateOne(
+      { _id: users.employee._id },
+      {
+        $set: {
+          "faceData.isRegistered": true,
+          "faceData.embeddings": [new Array(512).fill(0.01)],
+          "faceData.faceImages": ["https://res.cloudinary.com/test/image/authenticated/v1/faces/a.jpg"],
+          "faceData.faceImagePublicIds": ["faces/a"],
+        },
+      }
+    );
+    const token = await tokenFor(users.employee);
+    const res = await request(app).get("/api/users/me").set("Authorization", `Bearer ${token}`);
+
+    expect(res.status).toBe(200);
+    const body = res.body?.data ?? res.body;
+    expect(body.faceData?.isRegistered).toBe(true);
+    expect(body.faceData).not.toHaveProperty("embeddings");
+    expect(body.faceData).not.toHaveProperty("faceImages");
+    expect(body.faceData).not.toHaveProperty("faceImagePublicIds");
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// TC-FACE-010: Cập nhật khuôn mặt cần có đồng ý sinh trắc học
+// ─────────────────────────────────────────────────────────────────────────────
+describe("TC-FACE-010: PUT /api/face/register requires consent", () => {
+  test("returns 400 CONSENT_REQUIRED without a consent record", async () => {
+    const token = await tokenFor(users.employee);
+    const res = await request(app)
+      .put("/api/face/register")
+      .set("Authorization", `Bearer ${token}`)
+      .field("mode", "append")
+      .attach("images", fakeImageBuffer, { filename: "face1.jpg", contentType: "image/jpeg" });
+
+    expect(res.status).toBe(400);
+    expect(res.body.errorCode).toBe("CONSENT_REQUIRED");
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// TC-FACE-011: Đăng ký qua URL chỉ nhận ảnh Cloudinary của hệ thống (chặn SSRF)
+// ─────────────────────────────────────────────────────────────────────────────
+describe("TC-FACE-011: faceImages URLs are restricted", () => {
+  test("rejects internal or foreign URLs without fetching them", async () => {
+    const token = await tokenFor(users.employee);
+    const res = await request(app)
+      .post("/api/face/register")
+      .set("Authorization", `Bearer ${token}`)
+      .send({
+        consent_given: true,
+        faceImages: [
+          "http://169.254.169.254/latest/meta-data/",
+          "https://evil.example.com/a.jpg",
+          "https://res.cloudinary.com/someone-else/image/upload/a.jpg",
+          "http://localhost:8001/health",
+        ],
+      });
+
+    expect(res.status).toBe(400);
+    expect(mockRegisterFace).not.toHaveBeenCalled();
+  });
+});

@@ -642,6 +642,24 @@ class FaceService:
     # Anti-Spoofing Methods
     # =========================================================================
     
+    @staticmethod
+    def _no_anti_spoofing_result(reason: str) -> Dict[str, Any]:
+        """
+        Anti-spoofing was requested but no detector could run.
+
+        Fail-closed: treat the image as not verified instead of silently
+        accepting it as real (previous behaviour let any photo through when the
+        detectors were missing). Disable anti-spoofing explicitly with
+        ANTI_SPOOFING_ENABLED=false if that is really intended.
+        """
+        logger.error("Anti-spoofing unavailable, rejecting image: %s", reason)
+        return {
+            'is_real': False,
+            'confidence': 0.0,
+            'attack_type': 'anti_spoofing_unavailable',
+            'error': reason,
+        }
+
     def _check_anti_spoofing(
         self,
         face_crop: np.ndarray,
@@ -668,13 +686,15 @@ class FaceService:
             if sfas_result is not None:
                 return sfas_result
             # Fallback to texture if SFAS not available
-            return self.texture_analyzer.comprehensive_check(face_crop)
+            if self.texture_analyzer:
+                return self.texture_analyzer.comprehensive_check(face_crop)
+            return self._no_anti_spoofing_result('SFAS model and TextureAnalyzer not available')
 
         elif method == "texture":
             if self.texture_analyzer:
                 return self.texture_analyzer.comprehensive_check(face_crop)
             else:
-                return {'is_real': True, 'confidence': 0.0, 'error': 'TextureAnalyzer not initialized'}
+                return self._no_anti_spoofing_result('TextureAnalyzer not initialized')
 
         else:  # hybrid
             # Run both methods and combine. Fail-closed: if EITHER detector
@@ -712,7 +732,7 @@ class FaceService:
                 return sfas_result
             if texture_result:
                 return texture_result
-            return {'is_real': True, 'confidence': 0.0, 'error': 'No anti-spoofing method available'}
+            return self._no_anti_spoofing_result('No anti-spoofing method available')
     
     def check_anti_spoofing_only(
         self,

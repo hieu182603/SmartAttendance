@@ -11,11 +11,8 @@ import { BranchModel } from "../branches/branch.model.js";
 import { UserModel } from "../users/user.model.js";
 import { ShiftModel } from "../shifts/shift.model.js";
 import { RequestModel } from "../requests/request.model.js";
-import {
-  FaceService,
-  SpoofDetectedError,
-  FaceVerificationFailedError,
-} from "../face/face.service.js";
+import { FaceService } from "../face/face.service.js";
+import { verifyAttendanceFace } from "./attendance-face.js";
 import { uploadToCloudinary } from "../../config/cloudinary.js";
 import {
   emitAttendanceUpdate,
@@ -33,6 +30,28 @@ const getFaceService = () => {
   }
   return _faceServiceInstance;
 };
+
+// Face policy wiring (config is read per call so tests/env changes apply)
+const getAttendanceFaceConfig = () => ({
+  autoVerify:
+    FACE_RECOGNITION_CONFIG.ENABLED &&
+    FACE_RECOGNITION_CONFIG.AUTO_VERIFY_WHEN_REGISTERED,
+  // Face checks only run when the face feature is switched on for this server.
+  requireFaceVerification:
+    FACE_RECOGNITION_CONFIG.ENABLED && ATTENDANCE_CONFIG.REQUIRE_FACE_VERIFICATION,
+});
+
+const getAttendanceFaceDeps = () => ({
+  loadFaceData: (userId) =>
+    cacheAside(`face_data:${userId}`, 600, () =>
+      UserModel.findById(userId)
+        .select("faceData")
+        .lean()
+        .then((u) => u?.faceData ?? null)
+    ),
+  verifyFace: (userId, photo, faceData) =>
+    getFaceService().verifyUserFaceOptimized(userId, photo, faceData),
+});
 
 // ============================================================================
 // CONSTANTS
@@ -922,7 +941,8 @@ export const processCheckIn = async (
   latitude,
   longitude,
   accuracy,
-  photoFile
+  photoFile,
+  options = {}
 ) => {
   try {
     // Validate location
@@ -971,101 +991,20 @@ export const processCheckIn = async (
       }
     }
 
-    // ── Face verification (optimized: static imports, single DB query, fast verify) ──
+    // ── Face verification (see attendance-face.js for the policy) ──
     let faceVerified = false;
     let faceSimilarity = null;
-    const shouldAutoVerify = FACE_RECOGNITION_CONFIG.ENABLED && FACE_RECOGNITION_CONFIG.AUTO_VERIFY_WHEN_REGISTERED;
-    const requireFaceVerification = ATTENDANCE_CONFIG.REQUIRE_FACE_VERIFICATION;
-
-    if (shouldAutoVerify || requireFaceVerification) {
-      try {
-        // Load faceData from Redis cache (fall back to MongoDB on miss)
-        const faceData = await cacheAside(
-          `face_data:${userId}`,
-          600,
-          () => UserModel.findById(userId).select("faceData").lean().then((u) => u?.faceData ?? null)
-        );
-        const hasRegisteredFace = faceData?.isRegistered && faceData?.embeddings?.length > 0;
-
-        if (hasRegisteredFace) {
-          if (!photoFile) {
-            // No photo provided but face is registered
-            if (requireFaceVerification) {
-              return {
-                success: false,
-                data: null,
-                error: "Yêu cầu cung cấp ảnh để xác thực khuôn mặt. Vui lòng chụp ảnh và thử lại.",
-                code: "FACE_VERIFICATION_REQUIRED",
-              };
-            }
-            // Auto-verify mode: no photo → skip face verification, proceed GPS-only
-          } else {
-            // Photo provided + face registered → verify using optimized method
-            // NOTE: photoFile is already a raw Buffer (extracted by controller via req.file.buffer)
-            const faceService = getFaceService();
-            const result = await faceService.verifyUserFaceOptimized(
-              userId,
-              photoFile,
-              faceData
-            );
-            faceVerified = result.match;
-            faceSimilarity = result.similarity;
-
-            if (faceVerified) {
-              console.log(`[attendance] ✅ Khuôn mặt khớp (Độ tương đồng: ${(result.similarity * 100).toFixed(1)}%)`);
-            } else {
-              console.log(`[attendance] ❌ Khuôn mặt KHÔNG khớp (Độ tương đồng: ${(result.similarity * 100).toFixed(1)}%)`);
-            }
-
-            // Passive Anti-Spoofing — always blocking, never config-gated.
-            // If AI service flagged the image as spoof, it would already throw
-            // SpoofDetectedError; this is a defense-in-depth check in case the
-            // field came back in a success payload.
-            if (result.antiSpoofing && result.antiSpoofing.is_real === false) {
-              return {
-                success: false,
-                data: null,
-                error: `Phát hiện giả mạo khuôn mặt (${result.antiSpoofing.attack_type || "unknown"}). Vui lòng sử dụng khuôn mặt thật.`,
-                code: "SPOOF_DETECTED",
-              };
-            }
-
-            if (!faceVerified) {
-              if (requireFaceVerification) {
-                return {
-                  success: false,
-                  data: null,
-                  error: `Xác thực khuôn mặt thất bại (Độ tương đồng: ${(result.similarity * 100).toFixed(1)}%). Vui lòng thử lại hoặc liên hệ quản trị viên.`,
-                  code: "FACE_VERIFICATION_FAILED",
-                  similarity: result.similarity,
-                };
-              }
-              // Auto-verify mode: verification failed → log warning, proceed GPS-only
-              console.warn(`[attendance] Face verification failed for user ${userId}, similarity: ${result.similarity}, proceeding with GPS-only`);
-            }
-          }
-        }
-      } catch (error) {
-        // Anti-spoofing is ALWAYS blocking — regardless of requireFaceVerification config.
-        if (error instanceof SpoofDetectedError) {
-          return {
-            success: false,
-            data: null,
-            error: `Phát hiện giả mạo khuôn mặt (${error.antiSpoofingData?.attack_type || "unknown"}). Vui lòng sử dụng khuôn mặt thật.`,
-            code: "SPOOF_DETECTED",
-          };
-        }
-        if (requireFaceVerification) {
-          return {
-            success: false,
-            data: null,
-            error: `Không thể xác thực khuôn mặt: ${error.message}. Vui lòng thử lại.`,
-            code: "FACE_VERIFICATION_ERROR",
-          };
-        }
-        // Graceful degradation: proceed with GPS-only
-        console.warn(`[attendance] Face verification error, proceeding with GPS-only: ${error.message}`);
-      }
+    if (!options.faceBypass) {
+      const faceCheck = await verifyAttendanceFace({
+        userId,
+        photoFile,
+        action: "check_in",
+        config: getAttendanceFaceConfig(),
+        deps: getAttendanceFaceDeps(),
+      });
+      if (!faceCheck.ok) return faceCheck.result;
+      faceVerified = faceCheck.faceVerified;
+      faceSimilarity = faceCheck.faceSimilarity;
     }
 
     // Thông tin ngày trong tuần
@@ -1189,6 +1128,14 @@ export const processCheckIn = async (
           lowGpsAccuracy,
           isRemote: remoteWorker,
           ...(remoteWorker ? { approvalStatus: "PENDING" } : {}),
+          ...(options.faceBypass === "otp"
+            ? {
+                verificationFallback: "otp",
+                failedFaceImages: Array.isArray(options.failedFaceImages)
+                  ? options.failedFaceImages
+                  : [],
+              }
+            : {}),
         },
       },
       {
@@ -1311,7 +1258,8 @@ export const processCheckOut = async (
   longitude,
   accuracy,
   photoFile,
-  earlyCheckoutReason = null
+  earlyCheckoutReason = null,
+  options = {}
 ) => {
   try {
     // Validate location
@@ -1348,80 +1296,20 @@ export const processCheckOut = async (
     const dayOfWeek = now.getDay();
     const isWeekend = dayOfWeek === 0 || dayOfWeek === 6;
 
-    // ── Face verification for check-out — BLOCKING when face is registered ──
-    // Previously this was informational-only (just logged a warning), which
-    // let anyone with a registered user's credentials check-out on their
-    // behalf. Now mirrors check-in: if the user has a registered face and we
-    // have a photo, the verification must succeed.
+    // ── Face verification for check-out (same policy as check-in) ──
     let faceVerified = false;
     let faceSimilarity = null;
-    const shouldAutoVerify = FACE_RECOGNITION_CONFIG.ENABLED && FACE_RECOGNITION_CONFIG.AUTO_VERIFY_WHEN_REGISTERED;
-    const requireFaceVerification = ATTENDANCE_CONFIG.REQUIRE_FACE_VERIFICATION;
-
-    if (shouldAutoVerify && photoFile) {
-      try {
-        const faceData = await cacheAside(
-          `face_data:${userId}`,
-          600,
-          () => UserModel.findById(userId).select("faceData").lean().then((u) => u?.faceData ?? null)
-        );
-        const hasRegisteredFace = faceData?.isRegistered && faceData?.embeddings?.length > 0;
-
-        if (hasRegisteredFace) {
-          const faceService = getFaceService();
-          const result = await faceService.verifyUserFaceOptimized(
-            userId,
-            photoFile,
-            faceData
-          );
-          faceVerified = result.match;
-          faceSimilarity = result.similarity;
-
-          if (faceVerified) {
-            console.log(`[attendance] ✅ Khuôn mặt khớp (Độ tương đồng: ${(result.similarity * 100).toFixed(1)}%)`);
-          } else {
-            console.log(`[attendance] ❌ Khuôn mặt KHÔNG khớp (Độ tương đồng: ${(result.similarity * 100).toFixed(1)}%)`);
-          }
-
-          // Passive Anti-Spoofing — always blocking on check-out too.
-          if (result.antiSpoofing && result.antiSpoofing.is_real === false) {
-            return {
-              success: false,
-              data: null,
-              error: `Phát hiện giả mạo khuôn mặt (${result.antiSpoofing.attack_type || "unknown"}). Vui lòng sử dụng khuôn mặt thật.`,
-              code: "SPOOF_DETECTED",
-            };
-          }
-
-          if (!faceVerified) {
-            return {
-              success: false,
-              data: null,
-              error: `Khuôn mặt không khớp khi check-out (Độ tương đồng: ${(result.similarity * 100).toFixed(1)}%). Vui lòng thử lại.`,
-              code: "FACE_VERIFICATION_FAILED",
-              similarity: result.similarity,
-            };
-          }
-        }
-      } catch (error) {
-        if (error instanceof SpoofDetectedError) {
-          return {
-            success: false,
-            data: null,
-            error: `Phát hiện giả mạo khuôn mặt (${error.antiSpoofingData?.attack_type || "unknown"}). Vui lòng sử dụng khuôn mặt thật.`,
-            code: "SPOOF_DETECTED",
-          };
-        }
-        if (requireFaceVerification) {
-          return {
-            success: false,
-            data: null,
-            error: `Không thể xác thực khuôn mặt khi check-out: ${error.message}`,
-            code: "FACE_VERIFICATION_ERROR",
-          };
-        }
-        console.warn(`[attendance] Check-out face verification error (non-blocking): ${error.message}`);
-      }
+    if (!options.faceBypass) {
+      const faceCheck = await verifyAttendanceFace({
+        userId,
+        photoFile,
+        action: "check_out",
+        config: getAttendanceFaceConfig(),
+        deps: getAttendanceFaceDeps(),
+      });
+      if (!faceCheck.ok) return faceCheck.result;
+      faceVerified = faceCheck.faceVerified;
+      faceSimilarity = faceCheck.faceSimilarity;
     }
 
     // Find attendance record
@@ -1558,6 +1446,16 @@ export const processCheckOut = async (
       attendance.notes = attendance.notes
         ? `${attendance.notes}${additionalNote}`
         : additionalNote.trim();
+    }
+
+    if (options.faceBypass === "otp") {
+      attendance.verificationFallback = "otp";
+      if (Array.isArray(options.failedFaceImages) && options.failedFaceImages.length > 0) {
+        attendance.failedFaceImages = [
+          ...(attendance.failedFaceImages || []),
+          ...options.failedFaceImages,
+        ];
+      }
     }
 
     attendance.calculateWorkHours();
