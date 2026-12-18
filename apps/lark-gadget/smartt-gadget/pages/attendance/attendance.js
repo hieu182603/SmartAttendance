@@ -522,13 +522,19 @@ Page({
       return;
     }
 
+    const { latitude, longitude } = this.data;
+    if (latitude === null || longitude === null) {
+      this.setData({ otpError: "Cần bật định vị (GPS) để chấm công bằng OTP." });
+      return;
+    }
+
     this.setData({ otpLoading: true });
     tt.showLoading({ title: "Đang xác thực OTP...", mask: true });
 
     app.request({
       url: "/api/face/verify-fallback-otp",
       method: "POST",
-      data: { otp: otpVal.trim() },
+      data: { otp: otpVal.trim(), latitude, longitude },
       success: (res) => {
         tt.hideLoading();
         this.setData({ otpLoading: false });

@@ -22,6 +22,17 @@ const faceRateLimit = rateLimit({
   legacyHeaders: false,
 });
 
+// Stricter limit for the OTP fallback (6-digit code), per user when known.
+const otpFallbackRateLimit = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  validate: { keyGeneratorIpFallback: false },
+  keyGenerator: (req) => req.user?.userId?.toString() || req.ip,
+  message: { success: false, message: "Thử OTP quá nhiều lần, vui lòng đợi 15 phút." },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
 // Configure multer for multiple file uploads
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -132,22 +143,17 @@ faceRouter.delete("/consent", FaceController.withdrawConsent);
 
 /**
  * @route   POST /api/face/scan
- * @desc    Unified face scan — auto-detects registration vs verification + attendance
+ * @desc    REMOVED — returns 410. Use /api/attendance/checkin|checkout and /api/face/register.
  * @access  Private
  */
-faceRouter.post(
-  "/scan",
-  faceRateLimit,
-  upload.array("images", 5),
-  FaceController.scanFace
-);
+faceRouter.post("/scan", FaceController.scanFace);
 
 /**
  * @route   POST /api/face/verify-fallback-otp
  * @desc    Xác minh OTP fallback khi face scan thất bại 3 lần và ghi chấm công
  * @access  Private
  */
-faceRouter.post("/verify-fallback-otp", FaceController.verifyFaceFallbackOtp);
+faceRouter.post("/verify-fallback-otp", otpFallbackRateLimit, FaceController.verifyFaceFallbackOtp);
 
 export { faceRouter };
 

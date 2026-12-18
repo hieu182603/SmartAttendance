@@ -974,11 +974,20 @@ const ScanPage: React.FC = () => {
   const handleOtpFallbackSubmit = useCallback(async () => {
     if (isTrial) return;
     if (otpFallbackValue.length !== 6) return;
+    if (!locationData) {
+      toast.error("Cần bật định vị (GPS) để chấm công bằng OTP.");
+      return;
+    }
     setOtpFallbackLoading(true);
     try {
       const result = await api.post<{ success: boolean; action?: string; message?: string }>(
         "/face/verify-fallback-otp",
-        { otp: otpFallbackValue }
+        {
+          otp: otpFallbackValue,
+          latitude: locationData.latitude,
+          longitude: locationData.longitude,
+          accuracy: locationData.accuracy,
+        }
       );
       if (result.data.success) {
         const action = result.data.action ?? "check_in";
@@ -1002,7 +1011,7 @@ const ScanPage: React.FC = () => {
     } finally {
       setOtpFallbackLoading(false);
     }
-  }, [otpFallbackValue, voiceFeedback, faceDetection, setActiveAction]);
+  }, [otpFallbackValue, locationData, voiceFeedback, faceDetection, setActiveAction]);
 
   // ==========================================================================
   // EFFECTS

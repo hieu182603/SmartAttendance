@@ -4,32 +4,32 @@ import {
   FaceNotDetectedError,
   MultipleFacesError,
   PoorImageQualityError,
-  FaceVerificationFailedError,
   AIServiceTimeoutError,
   AIServiceError,
-  SpoofDetectedError,
 } from "./face.service.js";
 import {
   FACE_RECOGNITION_CONFIG,
-  FACE_FALLBACK_CONFIG,
 } from "../../config/app.config.js";
 import { aiServiceClient } from "../../utils/aiServiceClient.js";
 import FormData from "form-data";
 import axios from "axios";
-import { redisGet, redisSet, redisDel } from "../../config/redis.js";
+import { redisGet, redisDel } from "../../config/redis.js";
 import { OtpModel } from "../otp/otp.model.js";
 import { UserModel } from "../users/user.model.js";
-import { generateOTP, generateOTPExpiry } from "../../utils/otp.util.js";
-import { sendOTPEmail } from "../../utils/email.util.js";
 import crypto from "node:crypto";
 import { LogService } from "../logs/log.service.js";
 import { uploadFaceImage } from "../../utils/cloudinary.js";
 import { getClientIpAddress } from "../../utils/client-ip.util.js";
+import { AttendanceModel } from "../attendance/attendance.model.js";
+import {
+  processCheckIn,
+  processCheckOut,
+  getDateOnly,
+} from "../attendance/attendance.service.js";
 
-const FACE_FAIL_THRESHOLD = FACE_FALLBACK_CONFIG.FAIL_THRESHOLD;
-const FACE_FAIL_TTL = FACE_FALLBACK_CONFIG.FAIL_TTL_SECONDS;
 const faceFailKey = (userId) => `face_fail:${userId}`;
 const faceFailImagesKey = (userId) => `face_fail_images:${userId}`;
+const EARLY_CHECKOUT_REASONS = ["machine_issue", "personal_emergency", "manager_request"];
 
 export class FaceController {
   /**
@@ -549,253 +549,69 @@ export class FaceController {
   }
 
   // ==========================================================================
-  // UNIFIED FACE SCAN (POST /api/face/scan)
+  // UNIFIED FACE SCAN (POST /api/face/scan) — REMOVED
   // ==========================================================================
 
   /**
-   * Unified face scan — auto-detects registration vs verification + attendance
-   * POST /api/face/scan
+   * POST /api/face/scan (removed)
    *
-   * Body (multipart/form-data):
-   *   images[]          - 1–5 face images
-   *   livenessPassed    - "true" (required)
-   *   deviceId          - optional device identifier
-   *   timestamp         - optional ISO string
+   * This endpoint used to auto-register a face without biometric consent and
+   * record attendance without GPS/geofence checks. No client uses it; all
+   * attendance goes through /api/attendance/checkin|checkout and registration
+   * through /api/face/register. Kept as 410 so old callers get a clear answer.
    */
   static async scanFace(req, res) {
-    try {
-      const userId = req.user.userId;
-      const files = req.files;
-      const { deviceId } = req.body;
-
-      if (!files || files.length === 0) {
-        return res.status(400).json({
-          success: false,
-          errorCode: "VALIDATION_ERROR",
-          message: "No images provided. Please capture face images and try again.",
-        });
-      }
-
-      // Liveness trust is server-side only (Passive Anti-Spoofing inside AI service).
-      // We no longer accept a client-provided `livenessPassed` flag.
-      const faceService = new FaceService();
-      const result = await faceService.faceScan(userId, files, null, deviceId || null);
-
-      await LogService.createLog({
-        userId,
-        action: "face_scan_success",
-        entityType: "face_recognition",
-        details: {
-          description: "Face scan verified successfully",
-          attendanceRecorded: Boolean(result.attendanceRecorded),
-          attendanceAction: result.action || null,
-          confidence: result.confidence ?? null,
-        },
-        ipAddress: getClientIpAddress(req),
-        userAgent: req.headers["user-agent"],
-        status: "success",
-      });
-
-      return res.status(200).json({
-        success: true,
-        ...result,
-      });
-    } catch (error) {
-      console.error("Face scan error:", error);
-
-      // Handle specific error types
-      if (error instanceof FaceVerificationFailedError) {
-        const userId = req.user.userId;
-        const key = faceFailKey(userId);
-        const current = (await redisGet(key)) || 0;
-        const newCount = current + 1;
-        await redisSet(key, newCount, FACE_FAIL_TTL);
-
-        // Lưu ảnh thất bại vào Cloudinary và Redis để ghi vào attendance khi OTP thành công
-        try {
-          const files = req.files || [];
-          const newUrls = [];
-          for (const file of files) {
-            const uploaded = await uploadFaceImage(file.buffer);
-            newUrls.push(uploaded.url);
-          }
-          if (newUrls.length > 0) {
-            const imagesKey = faceFailImagesKey(userId);
-            const existing = (await redisGet(imagesKey)) || [];
-            await redisSet(imagesKey, [...existing, ...newUrls], FACE_FAIL_TTL);
-          }
-        } catch (uploadErr) {
-          console.error("Failed to save failed face image:", uploadErr);
-        }
-
-        const requireOtpFallback = newCount >= FACE_FAIL_THRESHOLD;
-
-        await LogService.createLog({
-          userId,
-          action: "face_scan_failed",
-          entityType: "face_recognition",
-          details: {
-            errorCode: "FACE_VERIFICATION_FAILED",
-            failCount: newCount,
-            requireOtpFallback,
-            confidence: error.similarity,
-            threshold: error.threshold,
-          },
-          ipAddress: getClientIpAddress(req),
-          userAgent: req.headers["user-agent"],
-          status: "failed",
-          errorMessage: error.message,
-        });
-
-        if (requireOtpFallback) {
-          // Gửi OTP fallback qua email
-          try {
-            const user = await UserModel.findById(userId).select("email name").lean();
-            const otpCode = generateOTP();
-            await OtpModel.deleteMany({ userId, purpose: "face_fallback" });
-            await OtpModel.create({
-              userId,
-              email: user.email,
-              code: otpCode,
-              purpose: "face_fallback",
-              expiresAt: generateOTPExpiry(10),
-            });
-            await sendOTPEmail(user.email, otpCode, user.name);
-          } catch (otpErr) {
-            console.error("Face fallback OTP send error:", otpErr);
-          }
-
-          return res.status(403).json({
-            success: false,
-            status: "failed",
-            errorCode: "FACE_VERIFICATION_FAILED",
-            requireOtpFallback: true,
-            message: "Xác thực khuôn mặt thất bại nhiều lần. Mã OTP đã được gửi qua email để check-in.",
-          });
-        }
-
-        return res.status(403).json({
-          success: false,
-          status: "failed",
-          errorCode: error.errorCode || "FACE_VERIFICATION_FAILED",
-          message: error.message,
-          confidence: error.similarity,
-          threshold: error.threshold,
-          attemptsLeft: FACE_FAIL_THRESHOLD - newCount,
-        });
-      }
-
-      if (error instanceof SpoofDetectedError) {
-        await LogService.createLog({
-          userId: req.user.userId,
-          action: "face_spoof_detected",
-          entityType: "face_recognition",
-          details: { errorCode: error.errorCode || "SPOOF_DETECTED", description: "Anti-spoofing check failed" },
-          ipAddress: getClientIpAddress(req),
-          userAgent: req.headers["user-agent"],
-          status: "failed",
-          errorMessage: error.message,
-        });
-        return res.status(error.statusCode || 403).json({
-          success: false,
-          errorCode: error.errorCode || "SPOOF_DETECTED",
-          message: error.message,
-          details: error.details || null,
-        });
-      }
-
-      if (error instanceof FaceNotDetectedError) {
-        return res.status(error.statusCode).json({
-          success: false,
-          errorCode: error.errorCode,
-          message: error.message,
-          details: error.details || null,
-        });
-      }
-
-      if (error instanceof MultipleFacesError) {
-        return res.status(error.statusCode).json({
-          success: false,
-          errorCode: error.errorCode,
-          message: error.message,
-          details: error.details || null,
-        });
-      }
-
-      if (error instanceof PoorImageQualityError) {
-        return res.status(error.statusCode).json({
-          success: false,
-          errorCode: error.errorCode,
-          message: error.message,
-          details: error.details || null,
-        });
-      }
-
-      if (error instanceof AIServiceUnavailableError) {
-        await LogService.createLog({
-          userId: req.user.userId,
-          action: "face_scan_failed",
-          entityType: "face_recognition",
-          details: { errorCode: "AI_SERVICE_UNAVAILABLE" },
-          ipAddress: getClientIpAddress(req),
-          userAgent: req.headers["user-agent"],
-          status: "failed",
-          errorMessage: "AI service unavailable",
-        });
-        return res.status(error.statusCode).json({
-          success: false,
-          errorCode: error.errorCode,
-          message: "Face recognition service is currently unavailable. Please try again later.",
-        });
-      }
-
-      if (error instanceof AIServiceTimeoutError) {
-        await LogService.createLog({
-          userId: req.user.userId,
-          action: "face_scan_failed",
-          entityType: "face_recognition",
-          details: { errorCode: "AI_SERVICE_TIMEOUT" },
-          ipAddress: getClientIpAddress(req),
-          userAgent: req.headers["user-agent"],
-          status: "failed",
-          errorMessage: "AI service timeout",
-        });
-        return res.status(error.statusCode).json({
-          success: false,
-          errorCode: error.errorCode,
-          message: "Face recognition service request timeout. Please try again.",
-        });
-      }
-
-      if (error instanceof AIServiceError) {
-        return res.status(error.statusCode || 500).json({
-          success: false,
-          errorCode: error.errorCode,
-          message: error.message,
-          details: error.details || null,
-        });
-      }
-
-      return res.status(500).json({
-        success: false,
-        errorCode: "INTERNAL_ERROR",
-        message: error.message || "Failed to process face scan",
-      });
-    }
+    return res.status(410).json({
+      success: false,
+      errorCode: "ENDPOINT_REMOVED",
+      message:
+        "Endpoint /api/face/scan đã ngừng hoạt động. Dùng /api/attendance/checkin hoặc /api/attendance/checkout để chấm công, và /api/face/register để đăng ký khuôn mặt.",
+    });
   }
 
   /**
    * Verify face fallback OTP and record attendance
    * POST /api/face/verify-fallback-otp
-   * Body: { otp: string }
+   * Body: { otp: string, latitude: number, longitude: number, accuracy?: number,
+   *         earlyCheckoutReason?: string }
+   *
+   * The OTP only replaces the face check. GPS / geofence, leave, shift and
+   * work-hour rules still apply through processCheckIn / processCheckOut.
+   * The OTP is consumed only when attendance is actually recorded, so the user
+   * can retry (e.g. after moving inside the office geofence).
    */
   static async verifyFaceFallbackOtp(req, res) {
     try {
       const userId = req.user.userId;
-      const { otp } = req.body;
+      const {
+        otp,
+        latitude: latRaw,
+        longitude: lonRaw,
+        accuracy: accRaw,
+        earlyCheckoutReason,
+      } = req.body || {};
 
       if (!otp || typeof otp !== "string" || otp.trim().length !== 6) {
         return res.status(400).json({ success: false, message: "OTP không hợp lệ (cần 6 chữ số)" });
+      }
+
+      const latitude = latRaw === undefined || latRaw === null || latRaw === "" ? NaN : Number(latRaw);
+      const longitude = lonRaw === undefined || lonRaw === null || lonRaw === "" ? NaN : Number(lonRaw);
+      if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
+        return res.status(400).json({
+          success: false,
+          code: "LOCATION_REQUIRED",
+          message: "Cần bật định vị (GPS) để chấm công bằng OTP.",
+        });
+      }
+      const accuracy = accRaw === undefined || accRaw === null || accRaw === "" ? null : Number(accRaw);
+
+      if (earlyCheckoutReason && !EARLY_CHECKOUT_REASONS.includes(earlyCheckoutReason)) {
+        return res.status(400).json({
+          success: false,
+          code: "INVALID_REASON",
+          message: "Lý do check-out sớm không hợp lệ",
+        });
       }
 
       const otpRecord = await OtpModel.findOne({ userId, purpose: "face_fallback" }).sort({ createdAt: -1 });
@@ -819,24 +635,45 @@ export class FaceController {
         return res.status(400).json({ success: false, message: "OTP không đúng" });
       }
 
-      // OTP hợp lệ — xóa OTP + reset fail counter + ghi chấm công
+      // OTP đúng — chấm công qua luồng chuẩn (GPS, geofence, ca làm...), chỉ bỏ bước so khuôn mặt.
+      const failedFaceImages = (await redisGet(faceFailImagesKey(userId))) || [];
+      const today = await AttendanceModel.findOne({ userId, date: getDateOnly() })
+        .select("checkIn checkOut approvalStatus")
+        .lean();
+      const action =
+        today?.checkIn && !today.checkOut && today.approvalStatus !== "REJECTED"
+          ? "check_out"
+          : "check_in";
+
+      const options = { faceBypass: "otp", failedFaceImages };
+      const result =
+        action === "check_out"
+          ? await processCheckOut(userId, latitude, longitude, accuracy, null, earlyCheckoutReason || null, options)
+          : await processCheckIn(userId, latitude, longitude, accuracy, null, options);
+
+      if (!result.success) {
+        // Không xóa OTP: người dùng có thể thử lại (vd. di chuyển vào vùng công ty).
+        return res.status(result.code === "ALREADY_CHECKED_IN" ? 409 : 400).json({
+          success: false,
+          action,
+          code: result.code,
+          message: result.error,
+          data: result.data,
+        });
+      }
+
       await OtpModel.deleteMany({ userId, purpose: "face_fallback" });
       await redisDel(faceFailKey(userId));
-
-      const failedFaceImages = (await redisGet(faceFailImagesKey(userId))) || [];
       await redisDel(faceFailImagesKey(userId));
-
-      const faceService = new FaceService();
-      const result = await faceService.recordAttendanceWithOtpFallback(userId, failedFaceImages);
 
       await LogService.createLog({
         userId,
         action: "face_fallback_otp_success",
         entityType: "face_recognition",
         details: {
-          description: "Attendance verified by OTP fallback after face scan failures",
-          attendanceRecorded: Boolean(result.attendanceRecorded),
-          attendanceAction: result.action || null,
+          description: "Attendance verified by OTP fallback after face verification failures",
+          attendanceRecorded: true,
+          attendanceAction: action,
           failedImageCount: failedFaceImages.length,
         },
         ipAddress: getClientIpAddress(req),
@@ -844,11 +681,19 @@ export class FaceController {
         status: "success",
       });
 
-      return res.status(200).json({ success: true, ...result });
+      return res.status(200).json({
+        success: true,
+        status: "verified",
+        attendanceRecorded: true,
+        action,
+        message: result.message,
+        data: result.data,
+      });
     } catch (error) {
       console.error("verifyFaceFallbackOtp error:", error);
       return res.status(500).json({ success: false, message: "Lỗi server. Vui lòng thử lại." });
     }
   }
+
 }
 
