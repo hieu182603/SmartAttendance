@@ -290,7 +290,7 @@ export class UserService {
       { $set: updateFields },
       { new: true, runValidators: true }
     )
-      .select("-password -otp -otpExpires")
+      .select("-password -otp -otpExpires -faceData.embeddings -faceData.faceImages -faceData.faceImagePublicIds")
       .populate("department", "name code")
       .populate("branch", "name address");
 
@@ -306,7 +306,7 @@ export class UserService {
    */
   static async getUserById(userId) {
     const user = await UserModel.findById(userId)
-      .select("-password -otp -otpExpires")
+      .select("-password -otp -otpExpires -faceData.embeddings -faceData.faceImages -faceData.faceImagePublicIds")
       .populate("department", "name code")
       .populate("branch", "name address");
 
@@ -456,7 +456,7 @@ export class UserService {
 
       [users, total] = await Promise.all([
         UserModel.find(query)
-          .select("-password -otp -otpExpires")
+          .select("-password -otp -otpExpires -faceData.embeddings -faceData.faceImages -faceData.faceImagePublicIds")
           .populate("branch", "name address")
           .populate("department", "name code")
           .populate("defaultShiftId", "name startTime endTime")
@@ -479,7 +479,7 @@ export class UserService {
       // Trả về tất cả users (cho client-side pagination)
       [users, total] = await Promise.all([
         UserModel.find(query)
-          .select("-password -otp -otpExpires")
+          .select("-password -otp -otpExpires -faceData.embeddings -faceData.faceImages -faceData.faceImagePublicIds")
           .populate("branch", "name address")
           .populate("department", "name code")
           .populate("defaultShiftId", "name startTime endTime")
@@ -500,7 +500,7 @@ export class UserService {
 
   static async getUserByIdForAdmin(userId, requester = null) {
     const user = await UserModel.findById(userId)
-      .select("-password -otp -otpExpires")
+      .select("-password -otp -otpExpires -faceData.embeddings -faceData.faceImages -faceData.faceImagePublicIds")
       .populate("branch", "name address")
       .populate("department", "name code")
       .populate("defaultShiftId", "name startTime endTime breakDuration isFlexible description");
@@ -717,7 +717,7 @@ export class UserService {
       userId,
       { $set: updateFields },
       { new: true, runValidators: true }
-    ).select("-password -otp -otpExpires").populate("branch", "name address").populate("department", "name code").populate("defaultShiftId");
+    ).select("-password -otp -otpExpires -faceData.embeddings -faceData.faceImages -faceData.faceImagePublicIds").populate("branch", "name address").populate("department", "name code").populate("defaultShiftId");
 
     if (!user) {
       throw new Error("User not found");
@@ -740,7 +740,7 @@ export class UserService {
       { $set: update },
       { new: true, runValidators: true }
     )
-      .select("-password -otp -otpExpires")
+      .select("-password -otp -otpExpires -faceData.embeddings -faceData.faceImages -faceData.faceImagePublicIds")
       .populate("department", "name code")
       .populate("branch", "name address");
 
@@ -767,7 +767,7 @@ export class UserService {
       { $set: { avatar: avatarUrl, avatarUrl } },
       { new: true, runValidators: true }
     )
-      .select("-password -otp -otpExpires")
+      .select("-password -otp -otpExpires -faceData.embeddings -faceData.faceImages -faceData.faceImagePublicIds")
       .populate("department", "name code")
       .populate("branch", "name address");
 

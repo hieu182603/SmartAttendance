@@ -93,8 +93,8 @@ export interface FaceRegistrationResponse {
   success: boolean;
   message: string;
   data?: {
-    embeddings: number[][];
-    faceImages: string[];
+    faceCount?: number;
+    registeredAt?: string;
     errors?: string[];
   };
 }

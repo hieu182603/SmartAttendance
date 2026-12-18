@@ -4,6 +4,7 @@ import {
   FaceNotDetectedError,
   MultipleFacesError,
   PoorImageQualityError,
+  FaceVerificationFailedError,
   AIServiceTimeoutError,
   AIServiceError,
 } from "./face.service.js";
@@ -21,6 +22,11 @@ import { LogService } from "../logs/log.service.js";
 import { uploadFaceImage } from "../../utils/cloudinary.js";
 import { getClientIpAddress } from "../../utils/client-ip.util.js";
 import { AttendanceModel } from "../attendance/attendance.model.js";
+import { deleteFaceImages } from "../../utils/cloudinary.js";
+import {
+  isAllowedFaceImageUrl,
+  cloudinaryPublicIdFromUrl,
+} from "./face-identity.util.js";
 import {
   processCheckIn,
   processCheckOut,
@@ -29,6 +35,13 @@ import {
 
 const faceFailKey = (userId) => `face_fail:${userId}`;
 const faceFailImagesKey = (userId) => `face_fail_images:${userId}`;
+const faceMismatchResponse = (res, error) =>
+  res.status(403).json({
+    success: false,
+    errorCode: "FACE_MISMATCH",
+    message: error.message,
+  });
+
 const EARLY_CHECKOUT_REASONS = ["machine_issue", "personal_emergency", "manager_request"];
 
 export class FaceController {
@@ -58,6 +71,9 @@ export class FaceController {
    * POST /api/face/register
    */
   static async registerFace(req, res) {
+    // Temporary uploads from /api/face/upload; deleted once registration ends
+    // (the service stores its own copy when registration succeeds).
+    let sourceImagePublicIds = [];
     try {
       const userId = req.user.userId;
       let files = req.files;
@@ -74,28 +90,22 @@ export class FaceController {
 
       if (faceImages && Array.isArray(faceImages) && faceImages.length > 0) {
         try {
-          // Validate URLs to prevent SSRF — only allow http/https to public hosts
-          // IPv4: loopback/private/link-local; IPv6: loopback (::1), unspecified (::),
-          // IPv4-mapped (::ffff:), link-local (fe80::/10), unique-local (fc00::/7)
-          const BLOCKED_IPV4 = /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.)/i;
-          const BLOCKED_IPV6 = /^(::1?$|::ffff:|fe80:|f[cd][0-9a-f]{2}:)/i;
+          // SSRF guard: only images our own Cloudinary account served (POST /api/face/upload).
+          const cloudName = process.env.CLOUDINARY_CLOUD_NAME;
           for (const url of faceImages) {
-            let parsed;
-            try { parsed = new URL(url); } catch {
-              throw new Error("URL ảnh không hợp lệ");
-            }
-            if (!["http:", "https:"].includes(parsed.protocol)) {
-              throw new Error("URL ảnh chỉ được dùng giao thức http hoặc https");
-            }
-            // new URL() giữ brackets cho IPv6 (vd "[::1]") — bỏ brackets trước khi kiểm tra
-            const host = parsed.hostname.replace(/^\[|\]$/g, "");
-            if (BLOCKED_IPV4.test(host) || BLOCKED_IPV6.test(host)) {
-              throw new Error("URL ảnh trỏ đến địa chỉ nội bộ không được phép");
+            if (!isAllowedFaceImageUrl(url, cloudName)) {
+              throw new Error("URL ảnh không hợp lệ (chỉ chấp nhận ảnh tải lên qua /api/face/upload)");
             }
           }
+          sourceImagePublicIds = faceImages.map(cloudinaryPublicIdFromUrl).filter(Boolean);
 
           files = await Promise.all(faceImages.map(async (url, idx) => {
-            const response = await axios.get(url, { responseType: 'arraybuffer', timeout: 10000, maxContentLength: 10 * 1024 * 1024 });
+            const response = await axios.get(url, {
+              responseType: 'arraybuffer',
+              timeout: 10000,
+              maxContentLength: 10 * 1024 * 1024,
+              maxRedirects: 0,
+            });
             return {
               buffer: Buffer.from(response.data),
               originalname: `face_${idx}.jpg`,
@@ -104,6 +114,9 @@ export class FaceController {
           }));
         } catch (downloadErr) {
           console.error("Failed to download face images from URLs:", downloadErr);
+          if (sourceImagePublicIds.length > 0) {
+            deleteFaceImages(sourceImagePublicIds).catch(() => {});
+          }
           return res.status(400).json({
             success: false,
             message: "Không tải được một số ảnh từ link đã gửi.",
@@ -127,14 +140,27 @@ export class FaceController {
       } : null;
 
       const faceService = new FaceService();
-      const result = await faceService.registerUserFace(userId, files, livenessData);
+      let result;
+      try {
+        result = await faceService.registerUserFace(userId, files, livenessData, {
+          requireMatchExisting: true,
+        });
+      } finally {
+        if (sourceImagePublicIds.length > 0) {
+          deleteFaceImages(sourceImagePublicIds).catch((err) =>
+            console.error("Failed to delete temporary face uploads:", err)
+          );
+        }
+      }
 
       // Save consent record (NĐ 13/2023)
       await UserModel.findByIdAndUpdate(userId, {
         "faceData.consent.given": true,
         "faceData.consent.givenAt": new Date(),
         "faceData.consent.version": "1.0",
-        "faceData.consent.channel": consent_channel || "web",
+        "faceData.consent.channel": ["web", "mobile", "lark"].includes(consent_channel)
+          ? consent_channel
+          : "web",
       });
 
       return res.status(200).json({
@@ -155,6 +181,10 @@ export class FaceController {
       }
 
       // Handle specific error types with error codes
+      if (error instanceof FaceVerificationFailedError) {
+        return faceMismatchResponse(res, error);
+      }
+
       if (error instanceof FaceNotDetectedError) {
         return res.status(error.statusCode).json({
           success: false,
@@ -251,6 +281,16 @@ export class FaceController {
       const userId = req.user.userId;
       const files = req.files;
       const mode = req.body.mode || "replace"; // replace, append, refresh
+
+      // NĐ 13/2023: updating biometric data needs a consent on record.
+      const consentUser = await UserModel.findById(userId).select("faceData.consent").lean();
+      if (!consentUser?.faceData?.consent?.given) {
+        return res.status(400).json({
+          success: false,
+          errorCode: "CONSENT_REQUIRED",
+          message: "Bạn cần đồng ý với chính sách thu thập dữ liệu sinh trắc học trước khi cập nhật khuôn mặt.",
+        });
+      }
       const { liveness_success, liveness_passed, liveness_confidence, liveness_challenge } = req.body;
 
       if (!files || files.length === 0) {
@@ -280,6 +320,10 @@ export class FaceController {
       console.error("Face update error:", error);
 
       // Handle specific error types with error codes
+      if (error instanceof FaceVerificationFailedError) {
+        return faceMismatchResponse(res, error);
+      }
+
       if (error instanceof FaceNotDetectedError) {
         return res.status(error.statusCode).json({
           success: false,

@@ -52,6 +52,11 @@ const upload = multer({
 // Multer instance for liveness routes where we only need fields (image as data URL)
 const livenessUpload = multer({
   storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 5 * 1024 * 1024, // 5MB image
+    fieldSize: 8 * 1024 * 1024, // data URL fields (base64 of a 5MB image)
+    files: 1,
+  },
 });
 
 faceRouter.post(
@@ -113,7 +118,7 @@ faceRouter.post(
  * @desc    Get user face registration status
  * @access  Private
  */
-faceRouter.get("/status", FaceController.getFaceStatus);
+faceRouter.get("/status", faceRateLimit, FaceController.getFaceStatus);
 
 /**
  * @route   PUT /api/face/register
@@ -132,14 +137,14 @@ faceRouter.put(
  * @desc    Delete user face data
  * @access  Private
  */
-faceRouter.delete("/register", FaceController.deleteFace);
+faceRouter.delete("/register", faceRateLimit, FaceController.deleteFace);
 
 /**
  * @route   DELETE /api/face/consent
  * @desc    Withdraw biometric consent and delete face data (NĐ 13/2023/NĐ-CP right to withdraw)
  * @access  Private
  */
-faceRouter.delete("/consent", FaceController.withdrawConsent);
+faceRouter.delete("/consent", faceRateLimit, FaceController.withdrawConsent);
 
 /**
  * @route   POST /api/face/scan
