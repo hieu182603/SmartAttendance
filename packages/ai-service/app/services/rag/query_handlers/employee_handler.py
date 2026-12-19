@@ -5,6 +5,7 @@ from datetime import datetime
 from bson import ObjectId
 from app.services.rag.query_handlers.base import BaseQueryHandler
 from app.services.rag.permissions import PermissionChecker
+from app.services.rag.tenant_scope import company_match
 
 logger = logging.getLogger(__name__)
 
@@ -210,9 +211,7 @@ class EmployeeQueryHandler(BaseQueryHandler):
             if not has_access:
                 return f"Xin lỗi, {self.error_message}"
 
-            query = permission_filter.copy()
-            if filters:
-                query.update(filters)
+            query = await self._build_scoped_query(permission_filter, filters)
 
             if query_type == 'count':
                 return await self._handle_count(query)
@@ -442,7 +441,7 @@ class EmployeeQueryHandler(BaseQueryHandler):
         
         try:
             pipeline = [
-                {"$match": {"isActive": True}},
+                {"$match": {"isActive": True, **(company_match() or {})}},
                 {"$group": {"_id": "$role", "count": {"$sum": 1}}}
             ]
             results = await self._aggregate(pipeline)

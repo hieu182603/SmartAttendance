@@ -3,8 +3,11 @@ version: '3.8'
 services:
   redis:
     image: redis:7-alpine
-    ports:
-      - "6379:6379"
+    # Không publish cổng 6379 ra máy chủ: Docker tự mở cổng publish vượt qua UFW,
+    # nên Redis (không mật khẩu, giữ refresh token) sẽ lộ ra Internet. Backend vẫn
+    # nối được qua mạng nội bộ của compose (redis://redis:6379).
+    expose:
+      - "6379"
     command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
     volumes:
       - redis-data:/data

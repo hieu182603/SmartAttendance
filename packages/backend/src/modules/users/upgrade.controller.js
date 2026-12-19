@@ -6,8 +6,12 @@ export class UpgradeController {
    */
   static async upgradeTrialUser(req, res) {
     try {
-      const userId = req.user.userId;
-      const upgradeData = req.body;
+      // Route chỉ dành cho SUPER_ADMIN: user cần nâng cấp được chỉ định qua body,
+      // không bao giờ là chính người gọi.
+      const { userId, ...upgradeData } = req.body || {};
+      if (!userId) {
+        return res.status(400).json({ success: false, message: "userId is required" });
+      }
 
       const result = await UpgradeService.upgradeTrialUser(userId, upgradeData);
 

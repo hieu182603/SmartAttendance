@@ -4,13 +4,31 @@ import { ROLES } from "../config/roles.config.js";
 
 const ROLE_PERMISSION_CONFIG_KEY = "SECURITY_ROLE_PERMISSIONS";
 const CACHE_TTL_MS = 60_000;
-let cachedRolePermissions = null;
-let cacheExpiresAt = 0;
+// Cache theo công ty: "global" = cấu hình chung (companyId null), còn lại = companyId.
+const rolePermissionCache = new Map();
 
-const getRolePermissionsMap = async () => {
+const mergeRolePermissions = (base, value) => {
+  const merged = { ...base };
+  if (!value || typeof value !== "object") return merged;
+  for (const [role, perms] of Object.entries(value)) {
+    if (Array.isArray(perms)) {
+      merged[role] = Array.from(new Set(perms.filter((p) => typeof p === "string")));
+    }
+  }
+  return merged;
+};
+
+/**
+ * Thứ tự áp dụng: quyền mặc định trong code → bản ghi chung (companyId null,
+ * chỉ SUPER_ADMIN sửa) → bản ghi riêng của công ty. ADMIN một công ty chỉ ghi
+ * được bản ghi của công ty mình, nên không ảnh hưởng công ty khác.
+ */
+export const getRolePermissionsMap = async (companyId = null) => {
   const now = Date.now();
-  if (cachedRolePermissions && cacheExpiresAt > now) {
-    return cachedRolePermissions;
+  const cacheKey = companyId ? String(companyId) : "global";
+  const cached = rolePermissionCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    return cached.value;
   }
 
   const defaults = {};
@@ -18,32 +36,30 @@ const getRolePermissionsMap = async () => {
     defaults[role] = [...perms];
   }
 
-  const doc = await SystemConfigModel.findOne({ key: ROLE_PERMISSION_CONFIG_KEY }).lean();
-  if (!doc || typeof doc.value !== "object" || doc.value == null) {
-    cachedRolePermissions = defaults;
-    cacheExpiresAt = now + CACHE_TTL_MS;
-    return cachedRolePermissions;
+  const globalDoc = await SystemConfigModel.findOne({
+    companyId: null,
+    key: ROLE_PERMISSION_CONFIG_KEY,
+  }).lean();
+  let merged = mergeRolePermissions(defaults, globalDoc?.value);
+
+  if (companyId) {
+    const companyDoc = await SystemConfigModel.findOne({
+      companyId,
+      key: ROLE_PERMISSION_CONFIG_KEY,
+    }).lean();
+    merged = mergeRolePermissions(merged, companyDoc?.value);
   }
 
-  const merged = { ...defaults };
-  for (const [role, perms] of Object.entries(doc.value)) {
-    if (Array.isArray(perms)) {
-      merged[role] = Array.from(new Set(perms.filter((p) => typeof p === "string")));
-    }
-  }
-
-  cachedRolePermissions = merged;
-  cacheExpiresAt = now + CACHE_TTL_MS;
+  rolePermissionCache.set(cacheKey, { value: merged, expiresAt: now + CACHE_TTL_MS });
   return merged;
 };
 
 export const invalidatePermissionCache = () => {
-  cachedRolePermissions = null;
-  cacheExpiresAt = 0;
+  rolePermissionCache.clear();
 };
 
-export const getEffectivePermissionsByRole = async (role) => {
-  const rolePerms = await getRolePermissionsMap();
+export const getEffectivePermissionsByRole = async (role, companyId = null) => {
+  const rolePerms = await getRolePermissionsMap(companyId);
   return rolePerms[role] ?? [];
 };
 
@@ -58,7 +74,7 @@ export const requirePermission = (requiredPermission) => {
         return next();
       }
 
-      const effectivePermissions = await getEffectivePermissionsByRole(userRole);
+      const effectivePermissions = await getEffectivePermissionsByRole(userRole, req.user?.companyId ?? null);
       req.user.permissions = effectivePermissions;
 
       if (!hasPermissionFromList(effectivePermissions, requiredPermission)) {
@@ -86,7 +102,7 @@ export const requireAnyPermission = (requiredPermissions = []) => {
         return next();
       }
 
-      const effectivePermissions = await getEffectivePermissionsByRole(userRole);
+      const effectivePermissions = await getEffectivePermissionsByRole(userRole, req.user?.companyId ?? null);
       req.user.permissions = effectivePermissions;
 
       const hasAny = requiredPermissions.some((permission) =>

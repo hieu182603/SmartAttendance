@@ -4,6 +4,7 @@
  */
 
 import { jest, describe, test, expect, beforeAll, afterAll } from "@jest/globals";
+import mongoose from "mongoose";
 
 process.env.JWT_SECRET = "test_jwt_secret_64chars_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
 process.env.REFRESH_TOKEN_SECRET = "test_refresh_secret_64chars_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
@@ -241,6 +242,21 @@ describe("TC-RBAC-007: Admin sessions access control", () => {
 // TC-RBAC-008: Cập nhật role permissions ở backend có hiệu lực tức thì
 // ─────────────────────────────────────────────────────────────────────────────
 describe("TC-RBAC-008: Backend role-permission override enforcement", () => {
+  // Quyền giờ lưu theo công ty, nên ADMIN, HR và MANAGER phải cùng một công ty.
+  const companyId = new mongoose.Types.ObjectId();
+  beforeAll(async () => {
+    await UserModel.updateMany(
+      { _id: { $in: [users.admin._id, users.hr_manager._id, users.manager._id] } },
+      { $set: { companyId } }
+    );
+  });
+  afterAll(async () => {
+    await UserModel.updateMany(
+      { _id: { $in: [users.admin._id, users.hr_manager._id, users.manager._id] } },
+      { $set: { companyId: null } }
+    );
+  });
+
   test("Revoke HR_MANAGER USERS_VIEW => cannot GET /api/users", async () => {
     const adminToken = await tokenFor(users.admin);
     const hrToken = await tokenFor(users.hr_manager);
@@ -309,5 +325,68 @@ describe("TC-RBAC-008: Backend role-permission override enforcement", () => {
       .set("Authorization", `Bearer ${adminToken}`)
       .send({ rolePerms: originalRolePerms });
     expect(restoreRes.status).toBe(200);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// TC-RBAC-009: ADMIN công ty A sửa quyền không ảnh hưởng công ty B
+// ─────────────────────────────────────────────────────────────────────────────
+describe("TC-RBAC-009: Role permissions are isolated per company", () => {
+  let adminA, hrB;
+  beforeAll(async () => {
+    const companyA = new mongoose.Types.ObjectId();
+    const companyB = new mongoose.Types.ObjectId();
+    adminA = await UserModel.create({
+      email: "rbac009-admin-a@test.com",
+      password: users.admin.password,
+      name: "Admin A",
+      role: "ADMIN",
+      isVerified: true,
+      isActive: true,
+      companyId: companyA,
+    });
+    hrB = await UserModel.create({
+      email: "rbac009-hr-b@test.com",
+      password: users.admin.password,
+      name: "HR B",
+      role: "HR_MANAGER",
+      isVerified: true,
+      isActive: true,
+      companyId: companyB,
+    });
+  });
+
+  test("Revoking HR_MANAGER USERS_VIEW in company A leaves company B untouched", async () => {
+    const adminToken = await tokenFor(adminA);
+    const hrBToken = await tokenFor(hrB);
+
+    const currentRes = await request(app)
+      .get("/api/users/role-permissions")
+      .set("Authorization", `Bearer ${adminToken}`);
+    expect(currentRes.status).toBe(200);
+
+    const nextRolePerms = structuredClone(currentRes.body.rolePerms);
+    nextRolePerms.HR_MANAGER = (nextRolePerms.HR_MANAGER || []).filter(
+      (p) => p !== "USERS_VIEW"
+    );
+    const updateRes = await request(app)
+      .put("/api/users/role-permissions")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({ rolePerms: nextRolePerms });
+    expect(updateRes.status).toBe(200);
+
+    const hrBRes = await request(app)
+      .get("/api/users")
+      .set("Authorization", `Bearer ${hrBToken}`);
+    expect(hrBRes.status).not.toBe(403);
+  });
+
+  test("ADMIN without a company cannot change role permissions", async () => {
+    const token = await tokenFor(users.admin);
+    const res = await request(app)
+      .put("/api/users/role-permissions")
+      .set("Authorization", `Bearer ${token}`)
+      .send({ rolePerms: {} });
+    expect(res.status).toBe(403);
   });
 });

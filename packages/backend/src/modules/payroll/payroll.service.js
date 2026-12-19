@@ -356,7 +356,10 @@ export function calculateDeductions(lateDays, unpaidAbsenceDays, baseSalary, rul
     deductions += lateDays * rules.DEDUCTIONS.LATE_ARRIVAL;
   }
 
-  if (rules.DEDUCTIONS.UNAUTHORIZED_ABSENCE?.PER_DAY) {
+  // Khi lương đã tính theo số ngày làm (CALCULATE_BY_WORK_DAYS), ngày nghỉ không
+  // lương / vắng không phép đã bị loại khỏi actualBaseSalary. Trừ thêm base/ngày
+  // ở đây sẽ trừ tiền hai lần cho cùng một ngày.
+  if (rules.DEDUCTIONS.UNAUTHORIZED_ABSENCE?.PER_DAY && !rules.CALCULATE_BY_WORK_DAYS) {
     const perDayDeduction = baseSalary / rules.STANDARD_WORK_DAYS;
     deductions += unpaidAbsenceDays * perDayDeduction;
   }
@@ -436,7 +439,7 @@ export async function generatePayrollRecord(userId, month) {
   const unpaidAbsence = (attendanceData.unpaidLeaveDays ?? 0) + (attendanceData.unauthorizedAbsenceDays ?? 0);
   const deductions = calculateDeductions(attendanceData.lateDays, unpaidAbsence, baseSalary, rules);
   const bonus = calculateBonus(attendanceData, baseSalary, rules);
-  const grossSalary = actualBaseSalary + overtimePay + bonus - deductions;
+  const grossSalary = Math.max(0, actualBaseSalary + overtimePay + bonus - deductions);
 
   let insurance = { social: 0, health: 0, unemployment: 0, total: 0, base: 0 };
   let tax = { taxableIncome: 0, personalDeduction: 0, dependentCount: 0, dependentDeduction: 0, taxableAfterDeduction: 0, amount: 0, bracketBreakdown: [] };
@@ -635,7 +638,7 @@ export async function previewPayrollRecord(userId, month) {
   const previewUnpaidAbsence = (attendanceData.unpaidLeaveDays ?? 0) + (attendanceData.unauthorizedAbsenceDays ?? 0);
   const deductions = calculateDeductions(attendanceData.lateDays, previewUnpaidAbsence, baseSalary);
   const bonus = calculateBonus(attendanceData, baseSalary);
-  const grossSalary = actualBaseSalary + overtimePay + bonus - deductions;
+  const grossSalary = Math.max(0, actualBaseSalary + overtimePay + bonus - deductions);
 
   let insurance = { social: 0, health: 0, unemployment: 0, total: 0, base: 0 };
   let tax = { taxableIncome: 0, personalDeduction: 0, dependentCount: 0, dependentDeduction: 0, taxableAfterDeduction: 0, amount: 0, bracketBreakdown: [] };

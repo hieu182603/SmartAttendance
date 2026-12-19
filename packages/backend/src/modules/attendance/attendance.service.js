@@ -5,6 +5,7 @@ import {
   FACE_RECOGNITION_CONFIG,
 } from "../../config/app.config.js";
 import { getGeofenceRadiusAsync } from "../config/config.service.js";
+import { getVNDateOnly, getVNDayOfWeek, toVNDateKey } from "../../utils/vnDate.util.js";
 import { EmployeeScheduleModel } from "../schedule/schedule.model.js";
 import { AttendanceModel } from "./attendance.model.js";
 import { BranchModel } from "../branches/branch.model.js";
@@ -334,10 +335,9 @@ export const buildDateQuery = (from, to) => {
  * @returns {Object} { start, end }
  */
 export const getDateRange = (date) => {
-  const targetDate = date ? new Date(date) : new Date();
-  targetDate.setHours(0, 0, 0, 0);
-  const nextDay = new Date(targetDate);
-  nextDay.setDate(nextDay.getDate() + 1);
+  // Cùng quy ước với trường `date` đã lưu: 00:00 UTC của ngày lịch VN.
+  const targetDate = toVNDateKey(date ? date : new Date());
+  const nextDay = new Date(targetDate.getTime() + 24 * 60 * 60 * 1000);
   return { start: targetDate, end: nextDay };
 };
 
@@ -346,10 +346,7 @@ export const getDateRange = (date) => {
  * @param {Date} date - Ngày cần convert
  * @returns {Date}
  */
-export const getDateOnly = (date = new Date()) => {
-  const d = new Date(date);
-  return new Date(d.getFullYear(), d.getMonth(), d.getDate());
-};
+export const getDateOnly = (date = new Date()) => getVNDateOnly(date);
 
 // ============================================================================
 // STATUS UTILITIES
@@ -1068,8 +1065,8 @@ export const processCheckIn = async (
       }
     }
 
-    // Thông tin ngày trong tuần
-    const dayOfWeek = now.getDay();
+    // Thông tin ngày trong tuần (theo giờ VN, không theo giờ server)
+    const dayOfWeek = getVNDayOfWeek(now);
     const isWeekend = dayOfWeek === 0 || dayOfWeek === 6;
 
     // Chặn chấm công nếu hôm nay đang trong thời gian nghỉ đã được duyệt
@@ -1344,8 +1341,8 @@ export const processCheckOut = async (
     const now = new Date();
     const dateOnly = getDateOnly(now);
 
-    // Thông tin ngày trong tuần
-    const dayOfWeek = now.getDay();
+    // Thông tin ngày trong tuần (theo giờ VN, không theo giờ server)
+    const dayOfWeek = getVNDayOfWeek(now);
     const isWeekend = dayOfWeek === 0 || dayOfWeek === 6;
 
     // ── Face verification for check-out — BLOCKING when face is registered ──

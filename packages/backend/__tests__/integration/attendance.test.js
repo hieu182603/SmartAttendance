@@ -5,6 +5,7 @@
  */
 
 import { jest, describe, test, expect, beforeAll, afterAll, beforeEach } from "@jest/globals";
+import { getVNDateOnly } from "../../src/utils/vnDate.util.js";
 
 process.env.JWT_SECRET = "test_jwt_secret_64chars_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
 process.env.REFRESH_TOKEN_SECRET = "test_refresh_secret_64chars_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
@@ -175,8 +176,8 @@ describe("TC-ATT-001: Checkin success", () => {
 describe("TC-ATT-002: Duplicate checkin returns 409", () => {
   test("second checkin on same day returns 409", async () => {
     const token = await tokenFor(users.employee);
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
+    // Ngày chấm công theo giờ VN (cùng quy ước với server), không theo giờ máy chạy test
+    const today = getVNDateOnly();
 
     // Insert attendance record directly for today
     await AttendanceModel.create({
@@ -203,8 +204,8 @@ describe("TC-ATT-002: Duplicate checkin returns 409", () => {
 describe("TC-ATT-003: Checkout with existing checkin", () => {
   test("checkout on a day with checkin record — not 401/403", async () => {
     const token = await tokenFor(users.employee);
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
+    // Ngày chấm công theo giờ VN (cùng quy ước với server), không theo giờ máy chạy test
+    const today = getVNDateOnly();
 
     await AttendanceModel.create({
       userId: users.employee._id,
@@ -248,8 +249,8 @@ describe("TC-ATT-004: Checkout without checkin returns 400", () => {
 describe("TC-ATT-005: Get own attendance history", () => {
   test("returns 200 with own records", async () => {
     const token = await tokenFor(users.employee);
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
+    // Ngày chấm công theo giờ VN (cùng quy ước với server), không theo giờ máy chạy test
+    const today = getVNDateOnly();
 
     await AttendanceModel.create({
       userId: users.employee._id,
@@ -291,8 +292,8 @@ describe("TC-ATT-005: Get own attendance history", () => {
 describe("TC-ATT-006: Admin creates manual attendance", () => {
   test("admin can POST /api/attendance with valid data", async () => {
     const token = await tokenFor(users.admin);
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
+    // Ngày chấm công theo giờ VN (cùng quy ước với server), không theo giờ máy chạy test
+    const today = getVNDateOnly();
 
     const res = await request(app)
       .post("/api/attendance")
@@ -329,8 +330,8 @@ describe("TC-ATT-006: Admin creates manual attendance", () => {
 describe("TC-ATT-007: Admin approves attendance", () => {
   test("manager can PATCH /:id/approve", async () => {
     const token = await tokenFor(users.manager);
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
+    // Ngày chấm công theo giờ VN (cùng quy ước với server), không theo giờ máy chạy test
+    const today = getVNDateOnly();
 
     const attendance = await AttendanceModel.create({
       userId: users.employee._id,
@@ -352,8 +353,8 @@ describe("TC-ATT-007: Admin approves attendance", () => {
 
   test("employee CANNOT approve (403)", async () => {
     const token = await tokenFor(users.employee);
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
+    // Ngày chấm công theo giờ VN (cùng quy ước với server), không theo giờ máy chạy test
+    const today = getVNDateOnly();
 
     const attendance = await AttendanceModel.create({
       userId: users.employee._id,

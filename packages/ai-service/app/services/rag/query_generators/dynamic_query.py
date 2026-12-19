@@ -7,6 +7,7 @@ from bson import ObjectId
 from bson.errors import InvalidId
 from app.services.rag.models import COLLECTION_SCHEMAS
 from app.services.rag.permissions import PermissionChecker
+from app.services.rag.tenant_scope import build_tenant_clause, company_match
 
 logger = logging.getLogger(__name__)
 
@@ -266,7 +267,9 @@ class DynamicQueryExecutor:
         try:
             dept_oid = self._to_object_id(department_id)
             # Match the actual DB schema: 'department' field
-            cursor = users_col.find({"department": dept_oid, "isActive": True}, {"_id": 1})
+            user_query = {"department": dept_oid, "isActive": True}
+            user_query.update(company_match() or {})
+            cursor = users_col.find(user_query, {"_id": 1})
             users = await cursor.to_list(length=None)
             return [u["_id"] for u in users]
         except Exception as e:
@@ -337,6 +340,14 @@ class DynamicQueryExecutor:
         for key in list(enforced_filter.keys()):
             if key in id_fields and isinstance(enforced_filter[key], str):
                 enforced_filter[key] = self._to_object_id(enforced_filter[key])
+
+        # Tenant isolation: always AND the caller's company filter last, so no
+        # LLM-generated filter can reach another company's data.
+        tenant_clause = await build_tenant_clause(collection_lower, self.collections)
+        if tenant_clause:
+            enforced_filter = (
+                {'$and': [enforced_filter, tenant_clause]} if enforced_filter else tenant_clause
+            )
 
         return True, enforced_filter, None
     
@@ -584,10 +595,11 @@ class DynamicQueryExecutor:
         branches_collection = getattr(self.collections, "branches_collection", None)
         users_collection = getattr(self.collections, "users_collection", None)
         if city and branches_collection is not None and users_collection is not None:
-            branches = await branches_collection.find({"city": {"$regex": city, "$options": "i"}, "status": "active"}).to_list(length=None)
+            tenant = company_match() or {}
+            branches = await branches_collection.find({"city": {"$regex": city, "$options": "i"}, "status": "active", **tenant}).to_list(length=None)
             branch_ids = [b['_id'] for b in branches]
             if branch_ids:
-                count = await users_collection.count_documents({"branch": {"$in": branch_ids}, "isActive": True})
+                count = await users_collection.count_documents({"branch": {"$in": branch_ids}, "isActive": True, **tenant})
                 return {"count": count, "city": city, "branch_count": len(branches), "explanation": query_data.get("explanation", "")}
         return {"count": 0, "explanation": f"Không tìm thấy dữ liệu cho {city}"}
 

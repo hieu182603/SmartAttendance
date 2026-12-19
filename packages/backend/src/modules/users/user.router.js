@@ -108,7 +108,13 @@ userRouter.get(
 );
 
 // Upgrade routes - PHẢI đặt TRƯỚC route /:id để tránh conflict
-userRouter.post("/upgrade-trial", UpgradeController.upgradeTrialUser);
+// Chỉ SUPER_ADMIN được chuyển tài khoản dùng thử thủ công. Người dùng tự nâng cấp
+// phải đi qua luồng thanh toán PayOS (billing webhook đã xác minh chữ ký).
+userRouter.post(
+    "/upgrade-trial",
+    requireRole([ROLES.SUPER_ADMIN]),
+    UpgradeController.upgradeTrialUser
+);
 userRouter.get("/upgrade-options", UpgradeController.getUpgradeOptions);
 userRouter.get("/upgrade-eligibility", UpgradeController.checkUpgradeEligibility);
 

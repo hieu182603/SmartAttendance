@@ -67,6 +67,7 @@ from app.utils.config import (
 # RAG package imports (modularized components)
 from app.services.rag.models import COLLECTION_SCHEMAS
 from app.services.rag.permissions import PermissionChecker
+from app.services.rag.tenant_scope import set_tenant_scope, reset_tenant_scope
 from app.services.rag.query_generators.intent_detector import IntentDetector
 from app.services.rag.query_generators.dynamic_query import (
     DynamicQueryGenerator,
@@ -913,6 +914,27 @@ TRẢ LỜI:"""
             return message
 
     async def _route_query(
+        self,
+        message: str,
+        role: str,
+        user_id: str,
+        department_id: Optional[str],
+        conversation_history: str = "",
+        company_id: Optional[str] = None,
+    ) -> Tuple[str, List[Dict[str, Any]]]:
+        """Run the query inside the caller's tenant scope (see rag/tenant_scope.py)
+        so every database lookup is limited to the caller's company."""
+        token = set_tenant_scope(role, company_id)
+        try:
+            return await self._route_query_unscoped(
+                message, role, user_id, department_id,
+                conversation_history=conversation_history,
+                company_id=company_id,
+            )
+        finally:
+            reset_tenant_scope(token)
+
+    async def _route_query_unscoped(
         self,
         message: str,
         role: str,

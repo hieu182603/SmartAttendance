@@ -206,7 +206,7 @@ export class AuthService {
         const { accessToken, refreshToken } = generateTokenFromUser(user);
         await redisSet(refreshKey(user._id), refreshToken, REFRESH_TTL);
         await AuthService.registerActiveSession(user, meta);
-        const permissions = await getEffectivePermissionsByRole(user.role);
+        const permissions = await getEffectivePermissionsByRole(user.role, user.companyId?._id ?? user.companyId ?? null);
         return {
             message: "Email verified successfully",
             token: accessToken,
@@ -296,7 +296,10 @@ export class AuthService {
         if (plain.companyId && typeof plain.companyId === "object") {
             plain.companyName = plain.companyId.name;
         }
-        plain.permissions = await getEffectivePermissionsByRole(plain.role);
+        plain.permissions = await getEffectivePermissionsByRole(
+            plain.role,
+            plain.companyId?._id ?? plain.companyId ?? null
+        );
         return plain;
     }
 
