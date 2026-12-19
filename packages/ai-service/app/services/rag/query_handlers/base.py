@@ -6,6 +6,7 @@ from typing import Dict, Any, Optional, List, Tuple
 from datetime import datetime, timedelta, timezone
 from bson import ObjectId
 from app.services.rag.permissions import PermissionChecker
+from app.services.rag.tenant_scope import and_clause, build_tenant_clause, company_match
 
 logger = logging.getLogger(__name__)
 
@@ -148,9 +149,11 @@ class BaseQueryHandler(ABC):
             except Exception:
                 dept_oid = department_id
             
-            # Find all active users in this department
+            # Find all active users in this department (within the caller's company)
+            user_query = {"department": dept_oid, "isActive": True}
+            user_query.update(company_match() or {})
             users = await users_collection.find(
-                {"department": dept_oid, "isActive": True},
+                user_query,
                 {"_id": 1}
             ).to_list(length=None)
             
@@ -228,26 +231,7 @@ class BaseQueryHandler(ABC):
             if not has_access:
                 return f"Xin lỗi, {self.error_message}. Bạn có thể hỏi tôi về thông tin cá nhân của bạn thay vì thông tin chung."
             
-            # Build query - separate special params from MongoDB filters
-            query = permission_filter.copy()
-            special_params = {}
-            if filters:
-                for key, value in filters.items():
-                    if key.startswith('__') and key.endswith('__'):
-                        # Special params (e.g., __range__, __absence_only__)
-                        special_params[key] = value
-                    else:
-                        query[key] = value
-            
-            # Re-inject special params into query for handlers that expect them
-            query.update(special_params)
-            
-            # Resolve __department_filter__ to actual userId $in filter
-            query = await self._resolve_department_filter(query)
-            
-            # Convert userId string to ObjectId for proper matching
-            if 'userId' in query and isinstance(query['userId'], str):
-                query['userId'] = self._convert_user_id(query['userId'])
+            query = await self._build_scoped_query(permission_filter, filters)
             
             # Handle query based on type
             if query_type == 'count':
@@ -285,6 +269,53 @@ class BaseQueryHandler(ABC):
             )
             return f"Xin lỗi, tôi gặp lỗi khi xử lý yêu cầu. Vui lòng thử lại sau hoặc liên hệ bộ phận hỗ trợ."
     
+    async def _build_scoped_query(
+        self,
+        permission_filter: Dict[str, Any],
+        filters: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """Combine the RBAC filter, LLM-generated params and the tenant filter.
+
+        Params come from the LLM and must never widen access: a param whose key
+        is already set by the permission filter (for example ``userId`` for an
+        employee) is ANDed with it instead of replacing it, and the company
+        filter is always ANDed last.
+        """
+        query = permission_filter.copy()
+        protected_keys = set(permission_filter.keys())
+        extra_clauses: List[Dict[str, Any]] = []
+        special_params: Dict[str, Any] = {}
+        if filters:
+            for key, value in filters.items():
+                if key.startswith('__') and key.endswith('__'):
+                    if key in protected_keys:
+                        # e.g. a manager's __department_filter__ cannot be swapped
+                        continue
+                    special_params[key] = value
+                elif key in protected_keys:
+                    extra_clauses.append({key: value})
+                elif key == '$and':
+                    continue  # never let params inject raw logical operators
+                else:
+                    query[key] = value
+
+        # Special params (e.g., __range__, __absence_only__) for handlers
+        query.update(special_params)
+
+        # Resolve __department_filter__ to actual userId $in filter
+        query = await self._resolve_department_filter(query)
+
+        # Convert userId string to ObjectId for proper matching
+        if 'userId' in query and isinstance(query['userId'], str):
+            query['userId'] = self._convert_user_id(query['userId'])
+        for clause in extra_clauses:
+            if 'userId' in clause and isinstance(clause['userId'], str):
+                clause['userId'] = self._convert_user_id(clause['userId'])
+            and_clause(query, clause)
+
+        tenant_clause = await build_tenant_clause(self.collection_name, self.collections)
+        return and_clause(query, tenant_clause)
+
     async def _resolve_employee_by_name(self, name: str) -> Optional[Dict[str, Any]]:
         """
         Find an employee by name using case-insensitive regex matching.
@@ -303,9 +334,10 @@ class BaseQueryHandler(ABC):
         try:
             # Escape regex special characters to prevent ReDoS or data leakage
             safe_name = re.escape(name)
-            user = await users_collection.find_one(
-                {"name": {"$regex": safe_name, "$options": "i"}, "isActive": True}
-            )
+            user_query = {"name": {"$regex": safe_name, "$options": "i"}, "isActive": True}
+            # Only look up people in the caller's own company
+            user_query.update(company_match() or {})
+            user = await users_collection.find_one(user_query)
             if user:
                 logger.debug(f"Resolved employee name '{name}' to userId: {user['_id']}")
             else:

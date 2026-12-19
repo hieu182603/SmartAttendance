@@ -264,7 +264,11 @@ payrollRecordSchema.index({ position: 1, month: -1 });
 // Tính tổng lương tự động
 payrollRecordSchema.pre("save", function (next) {
   const baseSalaryForCalculation = this.actualBaseSalary ?? this.baseSalary;
-  this.grossSalary = baseSalaryForCalculation + this.overtimePay + this.bonus - this.deductions;
+  // grossSalary có min: 0; không để âm (bản ghi âm bị bỏ qua khi tính lương).
+  this.grossSalary = Math.max(
+    0,
+    baseSalaryForCalculation + this.overtimePay + this.bonus - this.deductions
+  );
 
   // insurance và tax được gán từ service trước khi save
   const insuranceTotal = this.insurance?.total ?? 0;

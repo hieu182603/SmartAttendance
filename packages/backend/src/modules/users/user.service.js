@@ -5,7 +5,7 @@ import { BranchModel } from "../branches/branch.model.js";
 import { canManageRole } from "../../config/roles.config.js";
 import { SystemConfigModel } from "../config/config.model.js";
 import { ROLE_PERMISSIONS, PERMISSIONS } from "../../config/permissions.config.js";
-import { invalidatePermissionCache } from "../../middleware/permission.middleware.js";
+import { invalidatePermissionCache, getRolePermissionsMap } from "../../middleware/permission.middleware.js";
 import { canAccessUserTenant, TenantAccessError } from "../../utils/tenantCompany.util.js";
 import { redisDel } from "../../config/redis.js";
 import {
@@ -50,30 +50,17 @@ export async function autoFixLeaveBalance(user) {
 }
 
 export class UserService {
-  static async getRolePermissions() {
-    const base = {};
-    for (const [role, perms] of Object.entries(ROLE_PERMISSIONS)) {
-      base[role] = [...perms];
-    }
-
-    const doc = await SystemConfigModel.findOne({ key: ROLE_PERMISSION_CONFIG_KEY }).lean();
-    if (!doc || typeof doc.value !== "object" || doc.value == null) {
-      return base;
-    }
-
-    const merged = { ...base };
-    for (const [role, perms] of Object.entries(doc.value)) {
-      if (Array.isArray(perms)) {
-        merged[role] = Array.from(new Set(perms.filter((p) => typeof p === "string")));
-      }
-    }
-
-    return merged;
+  /**
+   * Quyền theo role của một công ty: mặc định → bản ghi chung → bản ghi của công ty.
+   * companyId null = cấu hình chung (chỉ SUPER_ADMIN được ghi).
+   */
+  static async getRolePermissions(companyId = null) {
+    return getRolePermissionsMap(companyId ?? null);
   }
 
-  static async updateRolePermissions(nextRolePerms, updatedBy) {
+  static async updateRolePermissions(nextRolePerms, updatedBy, companyId = null) {
     // Allow both built-in roles and existing custom roles to be edited.
-    const customRoles = await UserService.getCustomRoles();
+    const customRoles = await UserService.getCustomRoles(companyId);
     const allowedRoles = new Set([
       ...Object.keys(ROLE_PERMISSIONS),
       ...customRoles.map((r) => r.key),
@@ -89,20 +76,31 @@ export class UserService {
       );
     }
 
-    const merged = await UserService.getRolePermissions();
+    const scope = companyId ?? null;
+    const existingDoc = await SystemConfigModel.findOne({
+      companyId: scope,
+      key: ROLE_PERMISSION_CONFIG_KEY,
+    }).lean();
+    const stored =
+      existingDoc && existingDoc.value && typeof existingDoc.value === "object"
+        ? { ...existingDoc.value }
+        : {};
     for (const [role, perms] of Object.entries(normalized)) {
-      merged[role] = perms;
+      stored[role] = perms;
     }
 
     await SystemConfigModel.findOneAndUpdate(
-      { key: ROLE_PERMISSION_CONFIG_KEY },
+      { companyId: scope, key: ROLE_PERMISSION_CONFIG_KEY },
       {
         $set: {
+          companyId: scope,
           key: ROLE_PERMISSION_CONFIG_KEY,
           category: "security",
-          value: merged,
-          description: "Role permission overrides for backend authorization",
-          editableBy: ["SUPER_ADMIN", "ADMIN"],
+          value: stored,
+          description: scope
+            ? "Role permission overrides for one company"
+            : "Global role permission overrides (SUPER_ADMIN only)",
+          editableBy: scope ? ["SUPER_ADMIN", "ADMIN"] : ["SUPER_ADMIN"],
           updatedBy,
         },
       },
@@ -110,27 +108,32 @@ export class UserService {
     );
 
     invalidatePermissionCache();
-    return merged;
+    return UserService.getRolePermissions(scope);
   }
 
-  static async getCustomRoles() {
-    const doc = await SystemConfigModel.findOne({ key: CUSTOM_ROLES_CONFIG_KEY }).lean();
+  static async getCustomRoles(companyId = null) {
+    const doc = await SystemConfigModel.findOne({
+      companyId: companyId ?? null,
+      key: CUSTOM_ROLES_CONFIG_KEY,
+    }).lean();
     if (!doc || !Array.isArray(doc.value)) {
       return [];
     }
     return doc.value;
   }
 
-  static async saveCustomRolesConfig(roles, updatedBy) {
+  static async saveCustomRolesConfig(roles, updatedBy, companyId = null) {
+    const scope = companyId ?? null;
     await SystemConfigModel.findOneAndUpdate(
-      { key: CUSTOM_ROLES_CONFIG_KEY },
+      { companyId: scope, key: CUSTOM_ROLES_CONFIG_KEY },
       {
         $set: {
+          companyId: scope,
           key: CUSTOM_ROLES_CONFIG_KEY,
           category: "security",
           value: roles,
           description: "Custom role definitions",
-          editableBy: ["SUPER_ADMIN", "ADMIN"],
+          editableBy: scope ? ["SUPER_ADMIN", "ADMIN"] : ["SUPER_ADMIN"],
           updatedBy,
         },
       },
@@ -138,7 +141,7 @@ export class UserService {
     );
   }
 
-  static async createCustomRole(role, updatedBy) {
+  static async createCustomRole(role, updatedBy, companyId = null) {
     const allowedPermissions = new Set(Object.values(PERMISSIONS));
     const builtinRoles = new Set(Object.keys(ROLE_PERMISSIONS));
 
@@ -157,7 +160,7 @@ export class UserService {
       throw err;
     }
 
-    const existing = await UserService.getCustomRoles();
+    const existing = await UserService.getCustomRoles(companyId);
     if (existing.some((r) => r.key === key)) {
       const err = new Error("Mã role đã tồn tại");
       err.statusCode = 409;
@@ -182,17 +185,20 @@ export class UserService {
       permissions,
     };
 
-    await UserService.saveCustomRolesConfig([...existing, newRole], updatedBy);
+    await UserService.saveCustomRolesConfig([...existing, newRole], updatedBy, companyId);
 
     // Seed permissions into the role-permission map so the permission
     // middleware enforces them immediately for users holding this role.
-    await UserService.updateRolePermissions({ [key]: permissions }, updatedBy);
+    await UserService.updateRolePermissions({ [key]: permissions }, updatedBy, companyId);
 
     return newRole;
   }
 
-  static async removeRolePermsKey(key, updatedBy) {
-    const doc = await SystemConfigModel.findOne({ key: ROLE_PERMISSION_CONFIG_KEY });
+  static async removeRolePermsKey(key, updatedBy, companyId = null) {
+    const doc = await SystemConfigModel.findOne({
+      companyId: companyId ?? null,
+      key: ROLE_PERMISSION_CONFIG_KEY,
+    });
     if (doc && doc.value && typeof doc.value === "object" && key in doc.value) {
       const nextValue = { ...doc.value };
       delete nextValue[key];
@@ -204,9 +210,9 @@ export class UserService {
     }
   }
 
-  static async deleteCustomRole(key, updatedBy) {
+  static async deleteCustomRole(key, updatedBy, companyId = null) {
     const normalizedKey = String(key || "").trim();
-    const existing = await UserService.getCustomRoles();
+    const existing = await UserService.getCustomRoles(companyId);
     const next = existing.filter((r) => r.key !== normalizedKey);
     if (next.length === existing.length) {
       const err = new Error("Không tìm thấy role tùy chỉnh");
@@ -214,8 +220,8 @@ export class UserService {
       throw err;
     }
 
-    await UserService.saveCustomRolesConfig(next, updatedBy);
-    await UserService.removeRolePermsKey(normalizedKey, updatedBy);
+    await UserService.saveCustomRolesConfig(next, updatedBy, companyId);
+    await UserService.removeRolePermsKey(normalizedKey, updatedBy, companyId);
     return { key: normalizedKey };
   }
 

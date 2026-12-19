@@ -3,6 +3,7 @@ import XLSX from "xlsx";
 import { AttendanceModel } from "./attendance.model.js";
 import { BranchModel } from "../branches/branch.model.js";
 import { UserModel } from "../users/user.model.js";
+import { canAccessUserTenant } from "../../utils/tenantCompany.util.js";
 import { NotificationService } from "../notifications/notification.service.js";
 import {
   formatDateLabel,
@@ -1216,11 +1217,40 @@ export const approveEarlyCheckout = async (req, res) => {
       });
     }
 
+    if (workCredit !== undefined) {
+      const credit = Number(workCredit);
+      if (typeof workCredit === "boolean" || !Number.isFinite(credit) || credit < 0 || credit > 1) {
+        return res.status(400).json({ message: "workCredit phải là số từ 0 đến 1" });
+      }
+    }
+
     const attendance = await AttendanceModel.findById(id);
     if (!attendance) {
       return res
         .status(404)
         .json({ message: "Không tìm thấy bản ghi chấm công" });
+    }
+
+    // Chỉ duyệt bản ghi của nhân viên cùng công ty; MANAGER chỉ duyệt phòng ban mình.
+    if (req.user.role !== "SUPER_ADMIN") {
+      const recordUser = await UserModel.findById(attendance.userId)
+        .select("companyId department")
+        .lean();
+      if (!recordUser || !canAccessUserTenant(req.user, recordUser)) {
+        return res.status(403).json({
+          message: "Không có quyền duyệt bản ghi của công ty khác",
+        });
+      }
+      if (req.user.role === "MANAGER") {
+        const approver = await UserModel.findById(approverId).select("department").lean();
+        const approverDept = approver?.department?.toString() ?? null;
+        const recordDept = recordUser.department?.toString() ?? null;
+        if (!approverDept || approverDept !== recordDept) {
+          return res.status(403).json({
+            message: "Chỉ được duyệt bản ghi của nhân viên trong phòng ban mình",
+          });
+        }
+      }
     }
 
     // Chỉ duyệt được các bản ghi đang PENDING
@@ -1238,8 +1268,8 @@ export const approveEarlyCheckout = async (req, res) => {
     // Nếu APPROVED, tính lại workCredit
     if (approvalStatus === "APPROVED") {
       if (workCredit !== undefined) {
-        // Override workCredit nếu được chỉ định
-        attendance.workCredit = workCredit;
+        // Override workCredit nếu được chỉ định (đã kiểm 0–1 ở trên)
+        attendance.workCredit = Number(workCredit);
       } else {
         // Tự động tính workCredit dựa trên workHours
         const schedule = await getUserSchedule(

@@ -1,6 +1,63 @@
 import { PerformanceReviewModel } from "./performance.model.js";
 import mongoose from "mongoose";
 import { resolveTenantCompanyId } from "../../utils/tenantCompany.util.js";
+import { UserModel } from "../users/user.model.js";
+
+const emptyPage = (page, limit) => ({
+  reviews: [],
+  pagination: {
+    total: 0,
+    page: parseInt(page),
+    limit: parseInt(limit),
+    totalPages: 0,
+  },
+});
+
+/**
+ * Danh sách employeeId mà người gọi được xem đánh giá.
+ * - SUPER_ADMIN: không giới hạn, hoặc theo ?companyId= nếu có (trả null = không lọc).
+ * - ADMIN / HR_MANAGER: nhân viên cùng công ty.
+ * - MANAGER: nhân viên cùng công ty và cùng phòng ban.
+ * - Role khác (EMPLOYEE…): chỉ chính mình.
+ * Tài khoản không có companyId chỉ thấy người cũng không có companyId, không bao giờ
+ * rơi về "mọi công ty".
+ */
+export const getReviewScopeEmployeeIds = async (req) => {
+  const role = req.user?.role;
+  if (role === "SUPER_ADMIN") {
+    const companyId = resolveTenantCompanyId(req);
+    if (!companyId) return null;
+    const ids = await UserModel.find({ companyId }).distinct("_id");
+    return ids;
+  }
+
+  const companyId = req.user?.companyId ?? null;
+  if (role === "ADMIN" || role === "HR_MANAGER") {
+    return UserModel.find({ companyId }).distinct("_id");
+  }
+
+  if (role === "MANAGER") {
+    const me = await UserModel.findById(req.user.userId).select("department").lean();
+    if (!me?.department) return [];
+    return UserModel.find({ companyId, department: me.department }).distinct("_id");
+  }
+
+  return [new mongoose.Types.ObjectId(String(req.user.userId))];
+};
+
+const intersectIds = (scopeIds, ids) => {
+  if (scopeIds === null) return ids;
+  const allowed = new Set(scopeIds.map((id) => id.toString()));
+  return ids.filter((id) => allowed.has(id.toString()));
+};
+
+/** Người gọi có được xem đánh giá của employeeId này không. */
+const canAccessReviewOf = async (req, employeeId) => {
+  if (req.user?.role === "SUPER_ADMIN") return true;
+  if (!employeeId) return false;
+  const scopeIds = await getReviewScopeEmployeeIds(req);
+  return scopeIds.some((id) => id.toString() === employeeId.toString());
+};
 
 /**
  * Lấy danh sách đánh giá (có filter)
@@ -8,90 +65,16 @@ import { resolveTenantCompanyId } from "../../utils/tenantCompany.util.js";
 export const getReviews = async (req, res) => {
   try {
     const { period, status, search, page = 1, limit = 10 } = req.query;
-    const userRole = req.user.role;
-    const userId = req.user.userId;
 
     const filter = {};
     if (period && period !== "all") filter.period = period;
     if (status && status !== "all") filter.status = status;
 
-    // Role-based filtering
-    const UserModel = (await import("../users/user.model.js")).UserModel;
-    const currentUser = await UserModel.findById(userId).select("department");
-    
-    // SUPERVISOR và MANAGER chỉ thấy reviews trong department của họ
-    if (userRole === "MANAGER") {
-      if (currentUser && currentUser.department) {
-        // Lấy danh sách employees trong cùng department
-        const departmentEmployees = await UserModel.find({
-          department: currentUser.department,
-          isActive: true,
-        }).select("_id");
-        
-        const employeeIds = departmentEmployees.map((u) => u._id);
-        if (employeeIds.length > 0) {
-          filter.employeeId = { $in: employeeIds };
-        } else {
-          // Không có employees trong department, trả về empty
-          return res.json({
-            reviews: [],
-            pagination: {
-              total: 0,
-              page: parseInt(page),
-              limit: parseInt(limit),
-              totalPages: 0,
-            },
-          });
-        }
-      } else {
-        // Không có department, trả về empty
-        return res.json({
-          reviews: [],
-          pagination: {
-            total: 0,
-            page: parseInt(page),
-            limit: parseInt(limit),
-            totalPages: 0,
-          },
-        });
-      }
-    }
-    // HR_MANAGER, ADMIN, SUPER_ADMIN — SUPER_ADMIN có thể lọc theo ?companyId=
-    if (userRole === "ADMIN" || userRole === "SUPER_ADMIN") {
-      const companyId = resolveTenantCompanyId(req);
-      if (companyId) {
-        const companyUsers = await UserModel.find({ companyId, isActive: true }).select("_id");
-        const companyUserIds = companyUsers.map((u) => u._id);
-        if (companyUserIds.length === 0) {
-          return res.json({
-            reviews: [],
-            pagination: {
-              total: 0,
-              page: parseInt(page),
-              limit: parseInt(limit),
-              totalPages: 0,
-            },
-          });
-        }
-        if (filter.employeeId?.$in) {
-          const allowed = new Set(companyUserIds.map((id) => id.toString()));
-          const intersected = filter.employeeId.$in.filter((id) => allowed.has(id.toString()));
-          if (intersected.length === 0) {
-            return res.json({
-              reviews: [],
-              pagination: {
-                total: 0,
-                page: parseInt(page),
-                limit: parseInt(limit),
-                totalPages: 0,
-              },
-            });
-          }
-          filter.employeeId = { $in: intersected };
-        } else {
-          filter.employeeId = { $in: companyUserIds };
-        }
-      }
+    // Luôn giới hạn theo công ty và role (trước đây EMPLOYEE/HR rơi vào filter = {}).
+    const scopeIds = await getReviewScopeEmployeeIds(req);
+    if (scopeIds !== null) {
+      if (scopeIds.length === 0) return res.json(emptyPage(page, limit));
+      filter.employeeId = { $in: scopeIds };
     }
 
     const skip = (page - 1) * limit;
@@ -113,7 +96,7 @@ export const getReviews = async (req, res) => {
       
       const matchingUsers = await UserModel.find(searchUserQuery).select("_id");
 
-      const userIds = matchingUsers.map((u) => u._id);
+      const userIds = intersectIds(scopeIds, matchingUsers.map((u) => u._id));
       if (userIds.length > 0) {
         filter.employeeId = { $in: userIds };
       } else {
@@ -251,6 +234,12 @@ export const getReviewById = async (req, res) => {
       return res.status(404).json({ message: "Không tìm thấy đánh giá" });
     }
 
+    const reviewEmployeeId = review.employeeId?._id ?? review.employeeId;
+    if (!(await canAccessReviewOf(req, reviewEmployeeId))) {
+      // 404 thay vì 403 để không lộ việc id này tồn tại.
+      return res.status(404).json({ message: "Không tìm thấy đánh giá" });
+    }
+
     res.json(review);
   } catch (error) {
     console.error("Get review by id error:", error);
@@ -289,6 +278,11 @@ export const createReview = async (req, res) => {
       return res.status(400).json({ message: "ID nhân viên không hợp lệ" });
     }
 
+    const employee = await UserModel.findById(employeeId).select("companyId").lean();
+    if (!employee || !(await canAccessReviewOf(req, employeeId))) {
+      return res.status(404).json({ message: "Không tìm thấy nhân viên" });
+    }
+
     // Manager không thể set status = completed
     if (userRole === "MANAGER" && status === "completed") {
       return res.status(403).json({
@@ -309,6 +303,7 @@ export const createReview = async (req, res) => {
     }
 
     const review = new PerformanceReviewModel({
+      companyId: employee.companyId ?? null,
       employeeId,
       period,
       reviewDate: reviewDate || new Date(),
@@ -360,7 +355,7 @@ export const updateReview = async (req, res) => {
 
     // Kiểm tra quyền
     const existingReview = await PerformanceReviewModel.findById(id);
-    if (!existingReview) {
+    if (!existingReview || !(await canAccessReviewOf(req, existingReview.employeeId))) {
       return res.status(404).json({ message: "Không tìm thấy đánh giá" });
     }
 
@@ -457,11 +452,11 @@ export const deleteReview = async (req, res) => {
       return res.status(400).json({ message: "ID không hợp lệ" });
     }
 
-    const review = await PerformanceReviewModel.findByIdAndDelete(id);
-
-    if (!review) {
+    const review = await PerformanceReviewModel.findById(id).select("employeeId").lean();
+    if (!review || !(await canAccessReviewOf(req, review.employeeId))) {
       return res.status(404).json({ message: "Không tìm thấy đánh giá" });
     }
+    await PerformanceReviewModel.deleteOne({ _id: id });
 
     res.json({ message: "Xóa đánh giá thành công" });
   } catch (error) {
@@ -548,6 +543,11 @@ export const rejectReview = async (req, res) => {
       return res
         .status(400)
         .json({ message: "Vui lòng nhập lý do reject" });
+    }
+
+    const target = await PerformanceReviewModel.findById(id).select("employeeId").lean();
+    if (!target || !(await canAccessReviewOf(req, target.employeeId))) {
+      return res.status(404).json({ message: "Không tìm thấy đánh giá" });
     }
 
     const review = await PerformanceReviewModel.findByIdAndUpdate(
@@ -660,6 +660,9 @@ export const exportReviews = async (req, res) => {
     const filter = {};
     if (period && period !== "all") filter.period = period;
     if (status && status !== "all") filter.status = status;
+
+    const scopeIds = await getReviewScopeEmployeeIds(req);
+    if (scopeIds !== null) filter.employeeId = { $in: scopeIds };
 
     const reviews = await PerformanceReviewModel.find(filter)
       .populate("employeeId", "name position email department")

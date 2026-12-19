@@ -6,6 +6,8 @@ import {
 import { SystemConfigModel } from "./config.model.js";
 import { invalidateConfigCache } from "./config.service.js";
 
+const isSuperAdmin = (req) => req.user?.role === "SUPER_ADMIN";
+
 const canEdit = (config, role) => {
   if (role === "SUPER_ADMIN") return true;
   if (!Array.isArray(config.editableBy) || config.editableBy.length === 0) {
@@ -13,6 +15,22 @@ const canEdit = (config, role) => {
   }
   return config.editableBy.includes(role);
 };
+
+/**
+ * Cấu hình có hai tầng: bản chung (companyId null) chỉ SUPER_ADMIN được ghi,
+ * và bản ghi đè của từng công ty. Người dùng khác chỉ đọc bản chung và ghi
+ * bản ghi đè của công ty mình, nên thay đổi không lan sang công ty khác.
+ * Trả về null khi người gọi không phải SUPER_ADMIN và không thuộc công ty nào.
+ */
+const resolveScope = (req) => {
+  if (isSuperAdmin(req)) return { global: true, companyId: null };
+  const companyId = req.user?.companyId ?? null;
+  if (!companyId) return null;
+  return { global: false, companyId };
+};
+
+const noCompanyResponse = (res) =>
+  res.status(403).json({ message: "Tài khoản không thuộc công ty nào" });
 
 export const listConfigs = async (req, res) => {
   try {
@@ -24,22 +42,48 @@ export const listConfigs = async (req, res) => {
       }
       filter.category = category;
     }
+    const scope = resolveScope(req);
+    if (!scope) return noCompanyResponse(res);
+    if (!scope.global) {
+      filter.companyId = { $in: [null, scope.companyId] };
+    }
     const items = await SystemConfigModel.find(filter)
       .sort({ category: 1, key: 1 })
       .lean();
-    return res.json({ data: items });
+
+    if (scope.global) return res.json({ data: items });
+
+    // Bản của công ty thay cho bản chung cùng key.
+    const byKey = new Map();
+    for (const item of items) {
+      const existing = byKey.get(item.key);
+      if (!existing || item.companyId) byKey.set(item.key, item);
+    }
+    return res.json({ data: Array.from(byKey.values()) });
   } catch (error) {
     console.error("[config] list error", error);
     return res.status(500).json({ message: "Không lấy được cấu hình" });
   }
 };
 
+const findScopedConfig = async (key, scope) => {
+  if (scope.global) {
+    return { own: await SystemConfigModel.findOne({ companyId: null, key }), template: null };
+  }
+  const own = await SystemConfigModel.findOne({ companyId: scope.companyId, key });
+  const template = own ? null : await SystemConfigModel.findOne({ companyId: null, key });
+  return { own, template };
+};
+
 export const getConfigByKey = async (req, res) => {
   try {
     const key = String(req.params.key || "").toUpperCase();
-    const item = await SystemConfigModel.findOne({ key }).lean();
+    const scope = resolveScope(req);
+    if (!scope) return noCompanyResponse(res);
+    const { own, template } = await findScopedConfig(key, scope);
+    const item = own || template;
     if (!item) return res.status(404).json({ message: "Không tìm thấy cấu hình" });
-    return res.json({ data: item });
+    return res.json({ data: item.toObject ? item.toObject() : item });
   } catch (error) {
     console.error("[config] get error", error);
     return res.status(500).json({ message: "Không lấy được cấu hình" });
@@ -52,14 +96,21 @@ export const createConfig = async (req, res) => {
     if (!parse.success) {
       return res.status(400).json({ message: "Dữ liệu không hợp lệ", errors: parse.error.flatten() });
     }
-    const data = parse.data;
-    const existed = await SystemConfigModel.findOne({ key: data.key.toUpperCase() });
+    const scope = resolveScope(req);
+    if (!scope) return noCompanyResponse(res);
+    const data = { ...parse.data };
+    // Chỉ SUPER_ADMIN được đặt ai có quyền sửa.
+    if (!scope.global) delete data.editableBy;
+
+    const key = data.key.toUpperCase();
+    const existed = await SystemConfigModel.findOne({ companyId: scope.companyId, key });
     if (existed) {
       return res.status(409).json({ message: "Key đã tồn tại" });
     }
     const created = await SystemConfigModel.create({
       ...data,
-      key: data.key.toUpperCase(),
+      key,
+      companyId: scope.companyId,
       updatedBy: req.user?.userId,
     });
     invalidateConfigCache();
@@ -77,22 +128,37 @@ export const updateConfig = async (req, res) => {
     if (!parse.success) {
       return res.status(400).json({ message: "Dữ liệu không hợp lệ", errors: parse.error.flatten() });
     }
+    const scope = resolveScope(req);
+    if (!scope) return noCompanyResponse(res);
 
-    const existing = await SystemConfigModel.findOne({ key });
-    if (!existing) return res.status(404).json({ message: "Không tìm thấy cấu hình" });
+    const { own, template } = await findScopedConfig(key, scope);
+    const reference = own || template;
+    if (!reference) return res.status(404).json({ message: "Không tìm thấy cấu hình" });
 
-    if (!canEdit(existing, req.user?.role)) {
+    if (!canEdit(reference, req.user?.role)) {
       return res.status(403).json({ message: "Không có quyền chỉnh sửa cấu hình này" });
     }
 
-    existing.value = parse.data.value;
-    if (parse.data.category !== undefined) existing.category = parse.data.category;
-    if (parse.data.description !== undefined) existing.description = parse.data.description;
-    if (parse.data.editableBy !== undefined) existing.editableBy = parse.data.editableBy;
-    existing.updatedBy = req.user?.userId;
-    await existing.save();
+    // Công ty chưa có bản riêng: tạo bản ghi đè từ bản chung, không sửa bản chung.
+    const target =
+      own ||
+      new SystemConfigModel({
+        companyId: scope.companyId,
+        key,
+        category: template.category,
+        description: template.description,
+        editableBy: template.editableBy,
+      });
+
+    target.value = parse.data.value;
+    target.markModified("value");
+    if (parse.data.category !== undefined) target.category = parse.data.category;
+    if (parse.data.description !== undefined) target.description = parse.data.description;
+    if (parse.data.editableBy !== undefined && scope.global) target.editableBy = parse.data.editableBy;
+    target.updatedBy = req.user?.userId;
+    await target.save();
     invalidateConfigCache();
-    return res.json({ data: existing });
+    return res.json({ data: target });
   } catch (error) {
     console.error("[config] update error", error);
     return res.status(500).json({ message: "Không cập nhật được cấu hình" });
@@ -102,9 +168,20 @@ export const updateConfig = async (req, res) => {
 export const deleteConfig = async (req, res) => {
   try {
     const key = String(req.params.key || "").toUpperCase();
-    const existing = await SystemConfigModel.findOne({ key });
-    if (!existing) return res.status(404).json({ message: "Không tìm thấy cấu hình" });
-    await existing.deleteOne();
+    const scope = resolveScope(req);
+    if (!scope) return noCompanyResponse(res);
+
+    const { own, template } = await findScopedConfig(key, scope);
+    if (!own) {
+      if (template) {
+        return res.status(403).json({ message: "Không có quyền xoá cấu hình chung" });
+      }
+      return res.status(404).json({ message: "Không tìm thấy cấu hình" });
+    }
+    if (!canEdit(own, req.user?.role)) {
+      return res.status(403).json({ message: "Không có quyền xoá cấu hình này" });
+    }
+    await own.deleteOne();
     invalidateConfigCache();
     return res.json({ success: true });
   } catch (error) {

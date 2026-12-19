@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { toVNDateKey as normalizeAttendanceDate } from "../../utils/vnDate.util.js";
 
 /**
  * Chấm công - Mỗi nhân viên 1 bản ghi / ngày
@@ -19,10 +20,7 @@ const attendanceSchema = new mongoose.Schema(
     date: {
       type: Date,
       required: true,
-      set: (v) => {
-        const d = new Date(v);
-        return new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()));
-      },
+      set: (v) => normalizeAttendanceDate(v),
     },
     checkIn: { type: Date },
     checkOut: { type: Date },
@@ -152,8 +150,7 @@ attendanceSchema.methods.calculateWorkHours = function () {
 // Pre-save hook để tự động tính toán work hours và set status
 attendanceSchema.pre("save", function (next) {
   // Normalize date to UTC start of day
-  const d = new Date(this.date);
-  this.date = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()));
+  this.date = normalizeAttendanceDate(this.date);
 
   // Chỉ calculate khi checkIn hoặc checkOut thay đổi
   if (this.isModified("checkIn") || this.isModified("checkOut")) {

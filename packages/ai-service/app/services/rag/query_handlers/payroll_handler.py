@@ -187,14 +187,13 @@ class PayrollQueryHandler(BaseQueryHandler):
             return "\n".join(response_lines)
         
         # 2) Các truy vấn lương khác: chỉ HR/Admin/Super Admin được phép
-        has_access, _ = PermissionChecker.check(role, self.collection_name, department_id, user_id)
+        has_access, permission_filter = PermissionChecker.check(role, self.collection_name, department_id, user_id)
         if not has_access:
             return f"Xin lỗi, {self.error_message}. Thông tin lương chỉ dành cho quản lý cấp cao và bộ phận nhân sự."
         
         try:
-            query = {}
-            if filters:
-                query.update(filters)
+            # Always limited to the caller's company
+            query = await self._build_scoped_query(permission_filter, filters)
             
             if query_type == 'total':
                 return await self._handle_total(query)

@@ -19,14 +19,28 @@ import {
 import { logActivity } from "../../utils/logger.util.js";
 import * as XLSX from "xlsx";
 
+/**
+ * Công ty mà thao tác quyền/role áp dụng. ADMIN chỉ sửa được công ty của mình;
+ * tài khoản không thuộc công ty nào (trừ SUPER_ADMIN) không được sửa cấu hình chung.
+ */
+const resolveRoleConfigScope = (req) => {
+  const companyId = req.user?.companyId ?? null;
+  if (!companyId && req.user?.role !== "SUPER_ADMIN") {
+    const err = new Error("Tài khoản không thuộc công ty nào, không thể sửa quyền");
+    err.statusCode = 403;
+    throw err;
+  }
+  return companyId;
+};
+
 export class UserController {
   static async getRolePermissions(req, res) {
     try {
-      const rolePerms = await UserService.getRolePermissions();
+      const rolePerms = await UserService.getRolePermissions(resolveRoleConfigScope(req));
       return res.status(200).json({ rolePerms });
     } catch (error) {
       console.error("[UserController] Get role permissions error:", error);
-      return res.status(500).json({
+      return res.status(error.statusCode || 500).json({
         message: error.message || "Không thể tải cấu hình quyền",
       });
     }
@@ -44,7 +58,8 @@ export class UserController {
 
       const rolePerms = await UserService.updateRolePermissions(
         parse.data.rolePerms,
-        req.user?.userId
+        req.user?.userId,
+        resolveRoleConfigScope(req)
       );
 
       await logActivity(req, {
@@ -74,7 +89,7 @@ export class UserController {
       });
 
       console.error("[UserController] Update role permissions error:", error);
-      return res.status(500).json({
+      return res.status(error.statusCode || 500).json({
         message: error.message || "Không thể cập nhật cấu hình quyền",
       });
     }
@@ -82,11 +97,11 @@ export class UserController {
 
   static async getCustomRoles(req, res) {
     try {
-      const customRoles = await UserService.getCustomRoles();
+      const customRoles = await UserService.getCustomRoles(resolveRoleConfigScope(req));
       return res.status(200).json({ customRoles });
     } catch (error) {
       console.error("[UserController] Get custom roles error:", error);
-      return res.status(500).json({
+      return res.status(error.statusCode || 500).json({
         message: error.message || "Không thể tải role tùy chỉnh",
       });
     }
@@ -94,7 +109,11 @@ export class UserController {
 
   static async createCustomRole(req, res) {
     try {
-      const role = await UserService.createCustomRole(req.body, req.user?.userId);
+      const role = await UserService.createCustomRole(
+        req.body,
+        req.user?.userId,
+        resolveRoleConfigScope(req)
+      );
 
       await logActivity(req, {
         action: "create_custom_role",
@@ -113,7 +132,11 @@ export class UserController {
 
   static async deleteCustomRole(req, res) {
     try {
-      const result = await UserService.deleteCustomRole(req.params.key, req.user?.userId);
+      const result = await UserService.deleteCustomRole(
+        req.params.key,
+        req.user?.userId,
+        resolveRoleConfigScope(req)
+      );
 
       await logActivity(req, {
         action: "delete_custom_role",
